@@ -60,6 +60,11 @@ def test_decide_update(chaptercount, urlchaptercount, kwargs, expected):
     # Old epub without chapter URLs: compare counts only.
     (3, [], ['a', 'b', 'c', 'd'], (1, 0)),
     (3, [], ['a', 'b'], (0, 1)),
+    # Chapter list unknown (metadata from a series/list page with
+    # use_series_page_metadata): nothing counted, not every chapter
+    # as removed.
+    (3, ['a', 'b', 'c'], [], (0, 0)),
+    (3, [], [], (0, 0)),
 ])
 def test_count_chapter_changes(chaptercount, old_urls, site_urls, expected):
     assert count_chapter_changes(chaptercount, old_urls, site_urls) == expected
@@ -96,6 +101,9 @@ def test_is_story_gone_error(exc, expected):
     (0, True, False, 0, (1, True, False)),
     # Good fetch resets and unmarks.
     (5, False, True, 3, (0, False, True)),
+    # Story found, then a chapter 404ed: not gone, reset and unmark.
+    (2, True, True, 3, (0, False, True)),
+    (5, True, True, 3, (0, False, True)),
     # Other errors leave the counter alone.
     (2, False, False, 3, (2, False, False)),
     (None, False, False, 3, (0, False, False)),

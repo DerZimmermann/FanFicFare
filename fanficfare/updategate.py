@@ -46,8 +46,14 @@ def count_chapter_changes(chaptercount, old_chapter_urls, site_chapter_urls):
     in old_chapter_urls, so they count as new, same as an update would
     download them again.  Files without chapter URLs (very old epubs)
     are updated by chapter position, so only counts are compared.
+
+    No site_chapter_urls means the chapter list isn't known, eg
+    metadata from a series or list page (use_series_page_metadata),
+    so nothing is counted instead of every chapter as removed.
     '''
     site_chapter_urls = list(site_chapter_urls)
+    if not site_chapter_urls:
+        return (0, 0)
     old_chapter_urls = set(old_chapter_urls)
     if not old_chapter_urls:
         sitecount = len(site_chapter_urls)
@@ -80,8 +86,10 @@ def gone_step(prev_count, gone, good, threshold):
     Advance the consecutive "story gone" counter for one fetch attempt.
     Returns (new_count, mark, unmark):
 
+      good   -- the story was found on the site: reset and unmark.
+                Wins over gone, a 404 for a chapter after the story
+                was found doesn't mean the story is gone.
       gone   -- count up; mark once the count reaches threshold.
-      good   -- the story was fetched fine: reset and unmark.
       else   -- some other error: count unchanged, nothing to do.
 
     mark is only True on the attempt that reaches threshold, and again
@@ -90,9 +98,9 @@ def gone_step(prev_count, gone, good, threshold):
     when the book is marked.
     '''
     prev_count = prev_count or 0
+    if good:
+        return (0, False, True)
     if gone:
         count = prev_count + 1
         return (count, count >= max(1, threshold), False)
-    if good:
-        return (0, False, True)
     return (prev_count, False, False)

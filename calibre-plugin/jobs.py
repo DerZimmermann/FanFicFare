@@ -464,7 +464,9 @@ def do_download_for_worker(book,options,merge,notification=lambda x,y:x):
             book['comment']=str(e)
             book['icon']='dialog_error.png'
             book['status'] = _('Error')
-            book['story_gone'] = is_story_gone_error(e)
+            ## A 404 for a chapter after the story was found doesn't
+            ## mean the story is gone.
+            book['story_gone'] = is_story_gone_error(e) and not book.get('story_found',False)
             logger.info("Exception: %s:%s"%(book,book['comment']),exc_info=True)
     return book
 

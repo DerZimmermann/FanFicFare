@@ -899,7 +899,7 @@ class _LoopProgressDialog(QProgressDialog):
             book['good']=False
             book['status']=_("Error")
             book['comment']=str(e)
-            book['story_gone']=is_story_gone_error(e)
+            book['story_gone']=is_story_gone_error(e) and not book.get('story_found',False)
             logger.error("Exception: %s:%s"%(book,book['comment']),exc_info=True)
 
         self.updateStatus()

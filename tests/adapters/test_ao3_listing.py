@@ -123,6 +123,43 @@ def test_listing_blurb_metadata(monkeypatch, configuration):
     assert first['status'] == 'Completed'
 
 
+MYSTERY_BLURB = '''
+<li id="work_999" class="mystery work blurb group" role="article">
+  <div class="mystery header picture module">
+    <h4 class="heading">Mystery Work</h4>
+    <h5 class="heading">Part of <a href="/collections/coll">Coll</a></h5>
+  </div>
+</li>'''
+
+
+def test_listing_skips_blurb_without_work_link(monkeypatch, configuration):
+    url = 'https://archiveofourown.org/collections/coll/works'
+    html = page([blurb(111, 'One'), MYSTERY_BLURB, blurb(222, 'Two')], url, 1)
+    result, requested = run_listing(monkeypatch, configuration(), url, {1: html})
+
+    assert result['urllist'] == ['https://archiveofourown.org/works/111',
+                                 'https://archiveofourown.org/works/222']
+    assert [x['title'] for x in result['storydata']] == ['One', 'Two']
+
+
+def test_listing_skips_blurb_that_fails_to_parse(monkeypatch, configuration):
+    from fanficfare.adapters.base_otw_adapter import BaseOTWAdapter
+    orig = BaseOTWAdapter.set_story_metadata
+
+    def failing_set_story_metadata(self, soup):
+        if soup.get('id') == 'work_222':
+            raise ValueError('odd blurb')
+        return orig(self, soup)
+    monkeypatch.setattr(BaseOTWAdapter, 'set_story_metadata', failing_set_story_metadata)
+
+    url = 'https://archiveofourown.org/users/auth/works'
+    html = page([blurb(111, 'One'), blurb(222, 'Two'), blurb(333, 'Three')], url, 1)
+    result, requested = run_listing(monkeypatch, configuration(), url, {1: html})
+
+    assert result['urllist'] == ['https://archiveofourown.org/works/111',
+                                 'https://archiveofourown.org/works/333']
+
+
 def test_listing_pages_limited(monkeypatch, configuration):
     url = 'https://archiveofourown.org/tags/X/works?work_search%5Bsort_column%5D=kudos_count'
     pages = dict((n, page([blurb(n * 10 + 1, 'a%d' % n), blurb(n * 10 + 2, 'b%d' % n)], url, 6))

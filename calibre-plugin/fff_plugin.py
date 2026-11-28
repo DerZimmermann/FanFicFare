@@ -1830,7 +1830,11 @@ class FanFicFarePlugin(InterfaceAction):
     def check_chapter_loss(self,adapter,book,chaptercount,oldchaptersmap):
         '''Ask before an update drops chapters from the existing epub
         that are no longer on the site.  Raises NotGoingToDownload if
-        declined.'''
+        declined.
+
+        Metadata from a series or list page (use_series_page_metadata)
+        has no chapter list, count_chapter_changes() counts nothing
+        then.  The BG update notes removed chapters in its result.'''
         site_urls = [ x['url'] for x in adapter.get_chapters() ]
         old_urls = [ adapter.normalize_chapterurl(x) for x in (oldchaptersmap or {}).keys() ]
         (new_count,removed_count) = count_chapter_changes(chaptercount,old_urls,site_urls)

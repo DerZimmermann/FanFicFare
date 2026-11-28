@@ -782,8 +782,18 @@ class BaseOTWAdapter(BaseSiteAdapter):
         storydata = []
         def do_blurbs_loop(soup):
             for blurb in soup.select('li.work.blurb'):
+                ## Mystery (unrevealed) works in collections have no
+                ## link to the work.
+                if not blurb.select_one('h4.heading a[href*="/works/"]'):
+                    logger.debug("Skipping blurb without work link: %s"%blurb.get('id'))
+                    continue
                 self.reset_story()
-                self.set_story_metadata(blurb)
+                ## Don't lose the whole list to one odd blurb.
+                try:
+                    self.set_story_metadata(blurb)
+                except Exception as e:
+                    logger.warning("Skipping blurb %s: %s"%(blurb.get('id'),e),exc_info=True)
+                    continue
                 storyurl = self.story.getMetadataRaw('storyUrl')
                 if storyurl and storyurl not in urllist:
                     storydata.append(self.story.metadata)
