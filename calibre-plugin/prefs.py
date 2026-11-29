@@ -181,6 +181,16 @@ default_prefs['warn_chapter_loss'] = True
 default_prefs['detect_gone'] = True
 default_prefs['gone_threshold'] = 3
 default_prefs['discover_max_results'] = 50
+## Story Map: limits per fetch run, list pages fetched per author
+## or search, and edges.
+default_prefs['graph_max_authors_per_run'] = 25
+default_prefs['graph_max_searches_per_run'] = 10
+default_prefs['graph_author_pages'] = 2
+default_prefs['graph_search_pages'] = 1
+default_prefs['graph_similar_per_book'] = 10
+default_prefs['graph_tag_edges_per_book'] = 2
+default_prefs['graph_min_similarity'] = 0.1
+default_prefs['graph_cache_days'] = 14
 
 default_prefs['errorcol'] = ''
 default_prefs['save_all_errors'] = True

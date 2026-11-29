@@ -192,6 +192,7 @@ class FanFicFarePlugin(InterfaceAction):
         self.imap_pass = None
         self.download_job_manager = DownloadJobManager()
         self.clear_retry_books()
+        self.story_graph_dialog = None
 
     def initialization_complete(self):
         # otherwise configured hot keys won't work until the menu's
@@ -255,6 +256,11 @@ class FanFicFarePlugin(InterfaceAction):
         self.imap_pass = None
         # calibre_ids are only good for the library they came from.
         self.clear_retry_books()
+        self.close_story_graph()
+
+    def shutting_down(self):
+        self.close_story_graph()
+        return True
 
     def rebuild_menus(self):
         with self.menus_lock:
@@ -307,6 +313,12 @@ class FanFicFarePlugin(InterfaceAction):
             self.menu.addSeparator()
             anth_on = bool(self.get_epubmerge_plugin())
             self.discover_sub_menu = self.menu.addMenu(_('Discover New Stories'))
+            self.story_graph_action = self.create_menu_item_ex(self.discover_sub_menu, _('Story Map of Library...'),
+                                                               unique_name='Story Map of Library',
+                                                               shortcut_name=_('Story Map of Library'),
+                                                               image='view.png',
+                                                               triggered=self.show_story_graph)
+            self.discover_sub_menu.addSeparator()
             self.find_series_action = self.create_menu_item_ex(self.discover_sub_menu, _('Find Missing Series Parts of Selected Books'),
                                                                unique_name='Find Missing Series Parts',
                                                                image='search.png',
@@ -1525,12 +1537,53 @@ class FanFicFarePlugin(InterfaceAction):
         configuration.set_quit(quit_fn)
         return self.get_story_metadata_only(adapter,options)
 
-    def discover_get_urls(self,url,options):
+    def discover_get_urls(self,url,options,quit_fn=None,ini_snippet=None):
         '''get_urls_from_page() sharing caches and cookies (logins)
-        between pages.'''
-        configuration = self.share_config_caches(get_fff_config(url),options)
+        between pages.  ini_snippet overrides settings like
+        max_listing_pages, quit_fn stops waiting between pages.'''
+        configuration = self.share_config_caches(get_fff_config(url,ini_snippet=ini_snippet),options)
+        if quit_fn:
+            configuration.set_quit(quit_fn)
         geturls = GetURLs(configuration,get_fff_config)
         return run_off_gui_thread(geturls.get_urls_from_page,url)
+
+    ## -- Story Map
+
+    def show_story_graph(self,checked=False):
+        if not self.is_library_view():
+            self.do_status_message(_('Can only show the Story Map of the library'), 3000)
+            return
+        ## imported here, only needed when used.
+        from calibre_plugins.fanficfare_plugin.storygraph_dialog import StoryGraphDialog
+        if self.story_graph_dialog is None:
+            self.story_graph_dialog = StoryGraphDialog(self.gui, self)
+        self.story_graph_dialog.show_map()
+
+    def close_story_graph(self):
+        if getattr(self,'story_graph_dialog',None) is not None:
+            dialog = self.story_graph_dialog
+            self.story_graph_dialog = None
+            try:
+                dialog.cleanup()
+                dialog.close()
+                dialog.deleteLater()
+            except Exception as e:
+                logger.debug("Closing Story Map failed: %s"%e)
+
+    def show_books_in_library(self,ids,*args):
+        '''Select books in the library view, searching for them if the
+        current search hides them.'''
+        if not ids:
+            return
+        view = self.gui.library_view
+        view.select_rows(ids)
+        if not set(ids) <= set(view.get_selected_ids()):
+            self.gui.search.set_search_string(' or '.join([ 'id:=%d'%x for x in ids ]))
+            view.select_rows(ids)
+            if not set(ids) <= set(view.get_selected_ids()):
+                self.do_status_message(_('The book is hidden by the current Virtual library'), 5000)
+        self.gui.raise_()
+        self.gui.activateWindow()
 
     def discover_candidate(self,url,metadata):
         def joinv(val):

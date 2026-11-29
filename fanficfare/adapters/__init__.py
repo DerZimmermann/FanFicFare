@@ -209,6 +209,14 @@ def getNormalStoryURLSite(url):
         else:
             return None
 
+def get_site_class(url):
+    '''
+    The adapter class for url, or None.  Much faster than
+    getNormalStoryURLSite() because it doesn't create an adapter,
+    but doesn't validate or normalize the URL either.
+    '''
+    return _get_class_for(url)[0]
+
 ## Originally defined for INI [storyUrl] sections where story URL
 ## contains a title that can change, now also used for reject list.
 ## waaaay faster with classmethod.
