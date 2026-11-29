@@ -218,14 +218,18 @@ def test_listing_logs_in_once(monkeypatch, tmp_path):
     assert len(done) == 2
 
 
-def test_listing_without_login_when_login_throttled(monkeypatch, tmp_path):
+@pytest.mark.parametrize('error', ['http429', 'token'])
+def test_listing_without_login_when_login_throttled(monkeypatch, tmp_path, error):
     from fanficfare.adapters.base_otw_adapter import BaseOTWAdapter
-    from fanficfare.exceptions import HTTPErrorFFF
+    from fanficfare.exceptions import HTTPErrorFFF, FailedToDownload
     url = 'https://archiveofourown.org/users/auth/works'
     html = page([blurb(111, 'One')], url, 1)
     done = []
     def throttled(self, url, data):
         done.append(url)
+        if error == 'token':
+            ## AO3 bot servers busy: 429 for token_dispenser.json
+            raise FailedToDownload('Failed getting login token from token_dispenser.json')
         raise HTTPErrorFFF(url, 429, 'Too Many Requests')
     monkeypatch.setattr(BaseOTWAdapter, 'performLogin', throttled)
     configuration = login_configuration(tmp_path)

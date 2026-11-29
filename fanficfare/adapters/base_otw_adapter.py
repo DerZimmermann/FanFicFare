@@ -682,9 +682,12 @@ class BaseOTWAdapter(BaseSiteAdapter):
             tried.add(self.getSiteDomain())
             try:
                 self.performLogin(url,None)
-            except exceptions.HTTPErrorFFF as e:
-                ## the list is still there without login, only
-                ## without restricted works.
+            except exceptions.QuitDownloadException:
+                raise
+            except Exception as e:
+                ## The list is still there without login, only without
+                ## restricted works.  AO3 answers 429 to the login
+                ## token when its bot servers are busy.
                 logger.warning("Login failed (%s), getting %s without login."%(e,url))
             # get the list page with logged in session.
 

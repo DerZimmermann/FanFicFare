@@ -118,13 +118,25 @@ COLOR_GONE = QColor('#d0312d')
 LABEL_WIDTH = 160.0
 LABEL_PIXELS = 11
 ## HTTP status codes of sites asking to slow down, and how long to
-## wait before trying once more.
+## wait before each new try.  AO3's "bot servers" are often busy for
+## a short while only.
 SLOW_DOWN_CODES = (429, 503, 525)
-SLOW_DOWN_WAIT = 120
+SLOW_DOWN_WAITS = (30, 60, 120)
 ## AO3 can take a minute or more for a list page when busy.  Wait
 ## for it instead of giving up after connect_timeout and sending the
 ## same slow request again (which gets HTTP 429).
 LIST_PAGE_INI = 'connect_timeout:%d\nmax_request_retries:0'
+
+def site_message(e):
+    '''Short text of an error page, like AO3's "The bot servers are
+    currently overloaded...".'''
+    data = getattr(e, 'data', None) or b''
+    if isinstance(data, bytes):
+        data = data.decode('utf-8', 'replace')
+    if not data or len(data) > 5000:
+        return ''
+    text = sg.strip_html(data)
+    return text[:400] + ('\u2026' if len(text) > 400 else '')
 
 def is_timeout(e):
     '''requests/urllib3 read and connect timeouts.'''
@@ -1495,7 +1507,7 @@ class StoryGraphDialog(SizePersistedDialog):
         self.fetching = True
         self.plugin.question_cache = {}
         self.fetch_options.setdefault('site_counts', defaultdict(lambda : 100))
-        run = {'rate_limited':False, 'timeout':False, 'slowed':0,
+        run = {'rate_limited':False, 'timeout':False, 'slowed':0, 'message':'',
                'ini':ini_snippet, 'sleep':self.site_sleep()}
         before = len(self.graph.discovered_keys()) if self.graph else 0
         try:
@@ -1523,36 +1535,35 @@ class StoryGraphDialog(SizePersistedDialog):
             ## pages can take long, say which.
             progress.setLabelText(progress.labelText().split('\n')[0]+'\n'+
                                   _('Waiting for %(site)s: %(name)s')%{'site':self.site, 'name':item['name']})
-        try:
-            self.fetch_item(item, run, quit_fn)
-        except Exception as e:
-            if not isinstance(e, HTTPErrorFFF) and is_timeout(e):
-                ## the site didn't answer in connect_timeout, more
-                ## requests won't help now.
-                run['timeout'] = True
-                raise
-            if not isinstance(e, HTTPErrorFFF):
-                raise
-            if e.status_code not in SLOW_DOWN_CODES:
-                raise
-            ## Too many requests: wait, go slower and try once more
-            ## before giving up on this run.
-            run['slowed'] += 1
-            run['sleep'] = max(run['sleep'] * 2, 8.0)
-            if not self.wait_for_site(SLOW_DOWN_WAIT, quit_fn):
-                run['rate_limited'] = True
-                raise
+        waits = list(SLOW_DOWN_WAITS)
+        while True:
             try:
                 self.fetch_item(item, run, quit_fn)
-            except HTTPErrorFFF as e:
-                if e.status_code in SLOW_DOWN_CODES:
+                return
+            except Exception as e:
+                if not isinstance(e, HTTPErrorFFF):
+                    if is_timeout(e):
+                        ## the site didn't answer in connect_timeout,
+                        ## more requests won't help now.
+                        run['timeout'] = True
+                    raise
+                if e.status_code not in SLOW_DOWN_CODES:
+                    raise
+                run['message'] = site_message(e) or run['message']
+                if not waits:
                     run['rate_limited'] = True
-                raise
+                    raise
+                ## busy: wait, go slower and try again.
+                run['slowed'] += 1
+                run['sleep'] = min(30.0, max(run['sleep'] * 1.5, 8.0))
+                if not self.wait_for_site(waits.pop(0), e.status_code, quit_fn):
+                    run['rate_limited'] = True
+                    raise
 
-    def wait_for_site(self, seconds, quit_fn=None):
+    def wait_for_site(self, seconds, code, quit_fn=None):
         '''Wait for a site that asked to slow down, counting down in
         the progress dialog.  False if canceled.'''
-        logger.info("Story Map: %s asked to slow down, waiting %ds."%(self.site,seconds))
+        logger.info("Story Map: %s answered %s, waiting %ds."%(self.site,code,seconds))
         progress = QApplication.activeModalWidget()
         if not isinstance(progress, QProgressDialog):
             progress = None
@@ -1563,8 +1574,8 @@ class StoryGraphDialog(SizePersistedDialog):
                 if quit_fn and quit_fn():
                     return False
                 if progress:
-                    progress.setLabelText(_('%(site)s asks to slow down (too many requests).  Trying again in %(seconds)d seconds...')%
-                                          {'site':self.site, 'seconds':int(end - time.time())})
+                    progress.setLabelText(_('%(site)s is busy (HTTP %(code)s).  Trying again in %(seconds)d seconds...')%
+                                          {'site':self.site, 'code':code, 'seconds':int(end - time.time())})
                 loop = QEventLoop()
                 QTimer.singleShot(500, loop.quit)
                 loop.exec_()
@@ -1618,7 +1629,9 @@ class StoryGraphDialog(SizePersistedDialog):
             more = ''
             if run['rate_limited'] or run['timeout']:
                 if run['rate_limited']:
-                    why = _('%s asked to slow down (too many requests, HTTP 429/503).')%self.site
+                    why = _('%s is busy and asked to try again later (HTTP 429/503).')%self.site
+                    if run['message']:
+                        why += '</p><p>'+_('The site says: %s')%html.escape(run['message'])+'</p><p>'
                 else:
                     why = _('%(site)s did not answer within %(seconds)d seconds, it is probably very busy.')%\
                         {'site':self.site, 'seconds':prefs['graph_page_timeout']}
