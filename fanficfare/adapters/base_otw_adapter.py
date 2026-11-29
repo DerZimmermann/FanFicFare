@@ -19,6 +19,7 @@ import logging
 logger = logging.getLogger(__name__)
 import re
 import json
+import weakref
 from urllib.parse import urlparse, urlunparse, parse_qsl, urlencode
 
 from ..htmlcleanup import stripHTML
@@ -27,6 +28,10 @@ from .. import exceptions as exceptions
 from .base_adapter import BaseSiteAdapter, makeDate
 
 LOGOUT_STR='href="/users/logout'
+
+## {cookiejar:set of site domains} logins were tried for, list pages
+## log in only once per cookiejar (session).
+_login_tried = weakref.WeakKeyDictionary()
 
 class BaseOTWAdapter(BaseSiteAdapter):
 
@@ -666,24 +671,21 @@ class BaseOTWAdapter(BaseSiteAdapter):
         if self.getConfig("username"):
             ## Pages fetched one after another (plugin's Discover and
             ## Story Map) share cookies, and AO3 throttles (HTTP 429)
-            ## repeated logins: only log in when not logged in yet.
-            if self.has_login_cookie():
-                logger.debug("Already logged in (cookie), not logging in again.")
+            ## repeated logins: only log in once for the cookies.
+            ## The login token comes from token_dispenser.json, no
+            ## need to fetch the (slow) list page an extra time.
+            jar = self.get_configuration().get_cookiejar()
+            tried = _login_tried.setdefault(jar, set())
+            if self.getSiteDomain() in tried or self.has_login_cookie():
+                logger.debug("Logged in before, not logging in again.")
                 return
-            if self.getConfig("is_adult"):
-                if '?' in url:
-                    addurl = "&view_adult=true"
-                else:
-                    addurl = "?view_adult=true"
-            else:
-                addurl=""
-            # just to get an authenticity_token.
-            data = self.get_request(url+addurl)
-            if LOGOUT_STR in data:
-                logger.debug("Already logged in, not logging in again.")
-                return
-            # login the session.
-            self.performLogin(url,data)
+            tried.add(self.getSiteDomain())
+            try:
+                self.performLogin(url,None)
+            except exceptions.HTTPErrorFFF as e:
+                ## the list is still there without login, only
+                ## without restricted works.
+                logger.warning("Login failed (%s), getting %s without login."%(e,url))
             # get the list page with logged in session.
 
     def has_login_cookie(self):

@@ -191,6 +191,8 @@ default_prefs['graph_similar_per_book'] = 10
 default_prefs['graph_tag_edges_per_book'] = 2
 default_prefs['graph_min_similarity'] = 0.1
 default_prefs['graph_cache_days'] = 14
+## seconds to wait for a list page, AO3 can be very slow.
+default_prefs['graph_page_timeout'] = 240
 
 default_prefs['errorcol'] = ''
 default_prefs['save_all_errors'] = True

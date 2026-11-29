@@ -121,6 +121,18 @@ LABEL_PIXELS = 11
 ## wait before trying once more.
 SLOW_DOWN_CODES = (429, 503, 525)
 SLOW_DOWN_WAIT = 120
+## AO3 can take a minute or more for a list page when busy.  Wait
+## for it instead of giving up after connect_timeout and sending the
+## same slow request again (which gets HTTP 429).
+LIST_PAGE_INI = 'connect_timeout:%d\nmax_request_retries:0'
+
+def is_timeout(e):
+    '''requests/urllib3 read and connect timeouts.'''
+    while e is not None:
+        if 'timeout' in type(e).__name__.lower() or 'timed out' in str(e).lower():
+            return True
+        e = e.__cause__ or e.__context__
+    return False
 
 ## sizes, layout and edges ------------------------------------------
 
@@ -554,6 +566,8 @@ class StoryGraphDialog(SizePersistedDialog):
         self.queued = set()
         self.fetch_options = {}
         self.fetching = False
+        ## seconds a list page took, for estimates.
+        self.page_seconds = 30.0
         self.forces = None
         self.fit_pending = False
         self.positions_dirty = False
@@ -1466,7 +1480,7 @@ class StoryGraphDialog(SizePersistedDialog):
             return 0.0
 
     def confirm_fetch(self, title, pages, skipped, what):
-        seconds = pages * (self.site_sleep() + 2)
+        seconds = pages * (self.site_sleep() + self.page_seconds)
         if not skipped and seconds <= 120:
             return True
         msg = _('Fetch up to %(pages)d pages from %(site)s, about %(minutes)d minutes?')%\
@@ -1481,8 +1495,8 @@ class StoryGraphDialog(SizePersistedDialog):
         self.fetching = True
         self.plugin.question_cache = {}
         self.fetch_options.setdefault('site_counts', defaultdict(lambda : 100))
-        run = {'rate_limited':False, 'slowed':0, 'ini':ini_snippet,
-               'sleep':self.site_sleep()}
+        run = {'rate_limited':False, 'timeout':False, 'slowed':0,
+               'ini':ini_snippet, 'sleep':self.site_sleep()}
         before = len(self.graph.discovered_keys()) if self.graph else 0
         try:
             LoopProgressDialog(self,
@@ -1499,13 +1513,26 @@ class StoryGraphDialog(SizePersistedDialog):
         self.finish_fetch(items, title, before, run)
 
     def fetch_loop(self, item, run=None, quit_fn=None):
-        if run['rate_limited']:
+        if run['rate_limited'] or run['timeout']:
             item['good'] = False
-            item['comment'] = _('Skipped, the site asked to slow down.')
+            item['comment'] = _('Skipped, the site asked to slow down.') if run['rate_limited'] \
+                else _('Skipped, the site is not answering.')
             return
+        progress = QApplication.activeModalWidget()
+        if isinstance(progress, QProgressDialog):
+            ## pages can take long, say which.
+            progress.setLabelText(progress.labelText().split('\n')[0]+'\n'+
+                                  _('Waiting for %(site)s: %(name)s')%{'site':self.site, 'name':item['name']})
         try:
             self.fetch_item(item, run, quit_fn)
-        except HTTPErrorFFF as e:
+        except Exception as e:
+            if not isinstance(e, HTTPErrorFFF) and is_timeout(e):
+                ## the site didn't answer in connect_timeout, more
+                ## requests won't help now.
+                run['timeout'] = True
+                raise
+            if not isinstance(e, HTTPErrorFFF):
+                raise
             if e.status_code not in SLOW_DOWN_CODES:
                 raise
             ## Too many requests: wait, go slower and try once more
@@ -1548,7 +1575,7 @@ class StoryGraphDialog(SizePersistedDialog):
 
     def fetch_item(self, item, run, quit_fn=None):
         now = datetime.now()
-        ini = run['ini'] or ''
+        ini = (run['ini'] or '') + '\n' + LIST_PAGE_INI%prefs['graph_page_timeout']
         if run['slowed']:
             ini += '\nslow_down_sleep_time:%s'%run['sleep']
         if item['kind'] == 'story':
@@ -1558,8 +1585,11 @@ class StoryGraphDialog(SizePersistedDialog):
                            seeds=item['seeds'], name=item['name'])
             item['found'] = 0
             return
+        start = time.time()
         frompage = self.plugin.discover_get_urls(item['url'], self.fetch_options,
-                                                 quit_fn=quit_fn, ini_snippet=ini.strip() or None)
+                                                 quit_fn=quit_fn, ini_snippet=ini.strip())
+        ## for estimates of later runs.
+        self.page_seconds = 0.5 * self.page_seconds + 0.5 * (time.time() - start - run['sleep'])
         works = []
         for sd in frompage.get('storydata') or []:
             if not sd.get('storyUrl'):
@@ -1586,8 +1616,13 @@ class StoryGraphDialog(SizePersistedDialog):
             {'fetched':fetched, 'pages':len(items), 'new':new}
         if failed:
             more = ''
-            if run['rate_limited']:
-                more = '<p>'+_('%s asked to slow down (too many requests, HTTP 429).  What was fetched is kept.  Try again later, pages fetched already are skipped.')%self.site+'</p>'
+            if run['rate_limited'] or run['timeout']:
+                if run['rate_limited']:
+                    why = _('%s asked to slow down (too many requests, HTTP 429/503).')%self.site
+                else:
+                    why = _('%(site)s did not answer within %(seconds)d seconds, it is probably very busy.')%\
+                        {'site':self.site, 'seconds':prefs['graph_page_timeout']}
+                more = '<p>'+why+' '+_('What was fetched is kept.  Try again later, pages fetched already are skipped.')+'</p>'
             info_dialog(self, title, '<p>'+msg+'</p><p>'+_('Pages that could not be fetched: %d')%len(failed)+'</p>'+more,
                         det_msg='\n'.join([ '%s: %s'%(x['url'],x.get('comment')) for x in failed ]),
                         show=True, show_copy_button=True)

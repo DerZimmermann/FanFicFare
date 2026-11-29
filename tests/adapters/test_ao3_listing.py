@@ -196,21 +196,44 @@ def login_configuration(tmp_path):
     return configuration
 
 
-@pytest.mark.parametrize('logged_in,logins', [(False, 1), (True, 0)])
-def test_listing_login_only_when_needed(monkeypatch, tmp_path, logged_in, logins):
-    '''AO3 throttles repeated logins (HTTP 429): pages fetched with a
-    logged in session don't log in again.'''
-    from fanficfare.adapters.base_otw_adapter import BaseOTWAdapter, LOGOUT_STR
+def test_listing_logs_in_once(monkeypatch, tmp_path):
+    '''AO3 throttles repeated logins (HTTP 429): pages fetched with the
+    same cookies log in once, and don't fetch the list page an extra
+    time for it.'''
+    from fanficfare.adapters.base_otw_adapter import BaseOTWAdapter
     url = 'https://archiveofourown.org/users/auth/works'
     html = page([blurb(111, 'One')], url, 1)
-    if logged_in:
-        html = html.replace('<body>', '<body><a href="/users/logout">Log Out</a>')
     done = []
     monkeypatch.setattr(BaseOTWAdapter, 'performLogin',
                         lambda self, url, data: done.append(url) or True)
-    result, requested = run_listing(monkeypatch, login_configuration(tmp_path), url, {1: html})
-    assert len(done) == logins
-    assert result['urllist'] == ['https://archiveofourown.org/works/111']
+    configuration = login_configuration(tmp_path)
+    for i in range(3):
+        result, requested = run_listing(monkeypatch, configuration, url, {1: html})
+        assert requested == [url]
+        assert result['urllist'] == ['https://archiveofourown.org/works/111']
+    assert done == [url]
+    ## other cookies (session): log in again.
+    other = login_configuration(tmp_path)
+    run_listing(monkeypatch, other, url, {1: html})
+    assert len(done) == 2
+
+
+def test_listing_without_login_when_login_throttled(monkeypatch, tmp_path):
+    from fanficfare.adapters.base_otw_adapter import BaseOTWAdapter
+    from fanficfare.exceptions import HTTPErrorFFF
+    url = 'https://archiveofourown.org/users/auth/works'
+    html = page([blurb(111, 'One')], url, 1)
+    done = []
+    def throttled(self, url, data):
+        done.append(url)
+        raise HTTPErrorFFF(url, 429, 'Too Many Requests')
+    monkeypatch.setattr(BaseOTWAdapter, 'performLogin', throttled)
+    configuration = login_configuration(tmp_path)
+    for i in range(2):
+        result, requested = run_listing(monkeypatch, configuration, url, {1: html})
+        assert result['urllist'] == ['https://archiveofourown.org/works/111']
+    ## not tried again for every page.
+    assert len(done) == 1
 
 
 def test_listing_no_login_with_login_cookie(monkeypatch, tmp_path):
