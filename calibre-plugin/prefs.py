@@ -185,7 +185,7 @@ default_prefs['discover_max_results'] = 50
 ## or search, and edges.
 default_prefs['graph_max_authors_per_run'] = 25
 default_prefs['graph_max_searches_per_run'] = 10
-default_prefs['graph_author_pages'] = 2
+default_prefs['graph_author_pages'] = 1
 default_prefs['graph_search_pages'] = 1
 default_prefs['graph_similar_per_book'] = 10
 default_prefs['graph_tag_edges_per_book'] = 2

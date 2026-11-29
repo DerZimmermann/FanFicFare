@@ -28,7 +28,8 @@ from PyQt5.Qt import (QApplication, QVBoxLayout, QHBoxLayout, QLabel,
                       QCheckBox, QGraphicsView, QGraphicsScene, QGraphicsItem,
                       QGraphicsLineItem, QPainter, QPainterPath, QPen, QBrush,
                       QColor, QFont, QFontMetricsF, QRectF, QPointF, QLineF,
-                      QTimer, Qt, QUrl, QSize, QPalette, QEvent)
+                      QTimer, Qt, QUrl, QSize, QPalette, QEvent, QEventLoop,
+                      QProgressDialog)
 
 from calibre.gui2 import gprefs, info_dialog, question_dialog, open_url
 
@@ -68,6 +69,8 @@ ITEM_SELECTABLE = qenum(QGraphicsItem, 'GraphicsItemFlag.ItemIsSelectable')
 ITEM_MOVABLE = qenum(QGraphicsItem, 'GraphicsItemFlag.ItemIsMovable')
 ITEM_SENDS_GEOMETRY = qenum(QGraphicsItem, 'GraphicsItemFlag.ItemSendsGeometryChanges')
 ITEM_POSITION_CHANGED = qenum(QGraphicsItem, 'GraphicsItemChange.ItemPositionHasChanged')
+ITEM_IGNORES_TRANSFORMATIONS = qenum(QGraphicsItem, 'GraphicsItemFlag.ItemIgnoresTransformations')
+NO_BUTTON = qenum(Qt, 'MouseButton.NoButton')
 NO_INDEX = qenum(QGraphicsScene, 'ItemIndexMethod.NoIndex')
 BSP_INDEX = qenum(QGraphicsScene, 'ItemIndexMethod.BspTreeIndex')
 SOLID_LINE = qenum(Qt, 'PenStyle.SolidLine')
@@ -78,7 +81,7 @@ ROUND_CAP = qenum(Qt, 'PenCapStyle.RoundCap')
 LEFT_BUTTON = qenum(Qt, 'MouseButton.LeftButton')
 MIDDLE_BUTTON = qenum(Qt, 'MouseButton.MiddleButton')
 ELIDE_RIGHT = qenum(Qt, 'TextElideMode.ElideRight')
-ALIGN_CENTER = qenum(Qt, 'AlignmentFlag.AlignHCenter') | qenum(Qt, 'AlignmentFlag.AlignTop')
+ALIGN_CENTER = qenum(Qt, 'AlignmentFlag.AlignCenter')
 WINDOW_FLAGS = (qenum(Qt, 'WindowType.Window') |
                 qenum(Qt, 'WindowType.WindowMinMaxButtonsHint') |
                 qenum(Qt, 'WindowType.WindowCloseButtonHint'))
@@ -111,8 +114,13 @@ COLOR_REJECTED = QColor('#9a9a9a')
 COLOR_QUEUED = QColor('#2f6fd6')
 COLOR_GONE = QColor('#d0312d')
 
-LABEL_WIDTH = 150.0
+## story titles under the nodes, in screen pixels.
+LABEL_WIDTH = 160.0
 LABEL_PIXELS = 11
+## HTTP status codes of sites asking to slow down, and how long to
+## wait before trying once more.
+SLOW_DOWN_CODES = (429, 503, 525)
+SLOW_DOWN_WAIT = 120
 
 ## sizes, layout and edges ------------------------------------------
 
@@ -166,6 +174,45 @@ class EdgeItem(QGraphicsLineItem):
     def other(self, item):
         return self.b if item is self.a else self.a
 
+class LabelItem(QGraphicsItem):
+    '''
+    A story's title under its node, the same size on screen at any
+    zoom.  StoryGraphDialog.update_labels() shows only labels that
+    don't overlap others.
+    '''
+    def __init__(self, node_item):
+        QGraphicsItem.__init__(self, node_item)
+        self.node_item = node_item
+        dialog = node_item.dialog
+        metrics = dialog.label_metrics
+        self.text = metrics.elidedText(node_item.node.title or node_item.node.key,
+                                       ELIDE_RIGHT, LABEL_WIDTH)
+        advance = getattr(metrics, 'horizontalAdvance', None) or metrics.width
+        self.w = advance(self.text) + 8.0
+        self.h = metrics.height() + 2.0
+        self.setFlag(ITEM_IGNORES_TRANSFORMATIONS, True)
+        self.setAcceptedMouseButtons(NO_BUTTON)
+        self.setVisible(False)
+        self.place()
+
+    def place(self):
+        self.setPos(0, self.node_item.r + 2)
+
+    def boundingRect(self):
+        return QRectF(-self.w / 2, 0, self.w, self.h)
+
+    def paint(self, painter, option, widget=None):
+        dialog = self.node_item.dialog
+        rect = self.boundingRect()
+        background = QColor(dialog.base_color)
+        background.setAlpha(200)
+        painter.setPen(QPen(NO_PEN))
+        painter.setBrush(QBrush(background))
+        painter.drawRoundedRect(rect, 3, 3)
+        painter.setFont(dialog.label_font)
+        painter.setPen(QPen(dialog.text_color))
+        painter.drawText(rect, ALIGN_CENTER, self.text)
+
 class NodeItem(QGraphicsItem):
     def __init__(self, node, radius, dialog):
         QGraphicsItem.__init__(self)
@@ -175,22 +222,23 @@ class NodeItem(QGraphicsItem):
         self.edges = []
         self.hovered = False
         self.match = False
-        self._label = None
         self._tooltip = False
         self.setFlag(ITEM_SELECTABLE, True)
         self.setFlag(ITEM_MOVABLE, True)
         self.setFlag(ITEM_SENDS_GEOMETRY, True)
         self.setAcceptHoverEvents(True)
-        self.setZValue(3 if node.in_library else 2)
+        self.z = 3 if node.in_library else 2
+        self.setZValue(self.z)
+        self.label = LabelItem(self)
 
     def set_radius(self, radius):
         self.prepareGeometryChange()
         self.r = radius
+        self.label.place()
 
     def boundingRect(self):
-        r = self.r + 4
-        return QRectF(-max(r, LABEL_WIDTH / 2), -r,
-                      max(2 * r, LABEL_WIDTH), 2 * r + LABEL_PIXELS * 1.6)
+        r = self.r + 5
+        return QRectF(-r, -r, 2 * r, 2 * r)
 
     def shape(self):
         path = QPainterPath()
@@ -204,15 +252,7 @@ class NodeItem(QGraphicsItem):
             return COLOR_REJECTED
         return COLOR_DISCOVERED
 
-    def label(self):
-        if self._label is None:
-            self._label = self.dialog.label_metrics.elidedText(self.node.title or self.node.key,
-                                                               ELIDE_RIGHT, LABEL_WIDTH)
-        return self._label
-
     def paint(self, painter, option, widget=None):
-        t = painter.worldTransform()
-        lod = math.hypot(t.m11(), t.m12())
         node = self.node
         r = self.r
         fill = QColor(self.fill_color())
@@ -242,13 +282,6 @@ class NodeItem(QGraphicsItem):
             d = r * 0.6
             painter.drawLine(QPointF(-d, -d), QPointF(d, d))
             painter.drawLine(QPointF(-d, d), QPointF(d, -d))
-        show_label = (selected or self.hovered or self.match or
-                      lod >= (0.55 if node.in_library else 0.85))
-        if show_label and lod > 0.15:
-            painter.setFont(self.dialog.label_font)
-            painter.setPen(QPen(self.dialog.text_color))
-            painter.drawText(QRectF(-LABEL_WIDTH / 2, r + 2, LABEL_WIDTH, LABEL_PIXELS * 1.5),
-                             ALIGN_CENTER, self.label())
 
     def itemChange(self, change, value):
         if change == ITEM_POSITION_CHANGED:
@@ -261,17 +294,23 @@ class NodeItem(QGraphicsItem):
         if not self._tooltip:
             self._tooltip = True
             self.setToolTip(self.dialog.node_tooltip(self.node))
+        ## title on top of everything while hovered.
+        self.setZValue(10)
+        self.label.setVisible(True)
         self.update()
         QGraphicsItem.hoverEnterEvent(self, event)
 
     def hoverLeaveEvent(self, event):
         self.hovered = False
+        self.setZValue(self.z)
         self.update()
+        self.dialog.schedule_labels()
         QGraphicsItem.hoverLeaveEvent(self, event)
 
     def mouseReleaseEvent(self, event):
         QGraphicsItem.mouseReleaseEvent(self, event)
         self.dialog.positions_dirty = True
+        self.dialog.schedule_labels()
 
 class GraphView(QGraphicsView):
     def __init__(self, scene, dialog):
@@ -293,6 +332,7 @@ class GraphView(QGraphicsView):
         factor = new / cur
         self.scale(factor, factor)
         self.user_moved = True
+        self.dialog.schedule_labels()
 
     def wheelEvent(self, event):
         delta = event.angleDelta().y()
@@ -495,6 +535,7 @@ class StoryGraphDialog(SizePersistedDialog):
         self.setWindowIcon(plugin.qaction.icon())
 
         self.text_color = self.palette().color(PALETTE_TEXT)
+        self.base_color = self.palette().color(PALETTE_BASE)
         self.highlight_color = self.palette().color(PALETTE_HIGHLIGHT)
         self.label_font = QFont(self.font())
         self.label_font.setPixelSize(LABEL_PIXELS)
@@ -523,6 +564,10 @@ class StoryGraphDialog(SizePersistedDialog):
         self.layout_timer = QTimer(self)
         self.layout_timer.setInterval(30)
         self.layout_timer.timeout.connect(self.layout_tick)
+        self.label_timer = QTimer(self)
+        self.label_timer.setSingleShot(True)
+        self.label_timer.setInterval(120)
+        self.label_timer.timeout.connect(self.update_labels)
 
         self.build_ui()
         self.plugin.download_finished_signal.connect(self.on_download_finished)
@@ -883,6 +928,7 @@ class StoryGraphDialog(SizePersistedDialog):
         self.update_legend()
         self.update_status()
         self.update_add_button()
+        self.schedule_labels()
 
     ## -- layout
 
@@ -913,6 +959,7 @@ class StoryGraphDialog(SizePersistedDialog):
             self.items[key].setPos(QPointF(x, y))
         if self.fit_pending and not self.view.user_moved:
             self.fit_view(user=False)
+        self.schedule_labels()
         if done:
             self.layout_timer.stop()
             self.forces = None
@@ -967,6 +1014,62 @@ class StoryGraphDialog(SizePersistedDialog):
             self.view.resetTransform()
             self.view.scale(2.0, 2.0)
             self.view.centerOn(rect.center())
+        self.schedule_labels()
+
+    def schedule_labels(self):
+        '''Update which titles show, at most a few times a second.'''
+        if not self.label_timer.isActive():
+            self.label_timer.start()
+
+    def update_labels(self):
+        '''
+        Show the titles that fit: hovered, selected and filter matches
+        first, then library books with most connections, then the
+        rest, each only where it doesn't cover another title or node.
+        Zooming in shows more of them.
+        '''
+        if not self.items:
+            return
+        scale = self.view.transform().m11() or 1.0
+        visible = [ i for i in self.items.values() if i.isVisible() ]
+        def priority(item):
+            node = item.node
+            return (0 if item.hovered else 1,
+                    0 if item.isSelected() else 1,
+                    0 if item.match else 1,
+                    0 if node.in_library else 1,
+                    -len(item.edges), -item.r, node.key)
+        cell = (LABEL_WIDTH + 10.0) / scale
+        grid = {}
+        def cells(x1, y1, x2, y2):
+            for cx in range(int(math.floor(x1 / cell)), int(math.floor(x2 / cell)) + 1):
+                for cy in range(int(math.floor(y1 / cell)), int(math.floor(y2 / cell)) + 1):
+                    yield (cx, cy)
+        def add(rect):
+            for c in cells(*rect[:4]):
+                grid.setdefault(c, []).append(rect)
+        def hits(rect):
+            (x1, y1, x2, y2, owner) = rect
+            for c in cells(x1, y1, x2, y2):
+                for (a1, b1, a2, b2, other) in grid.get(c, ()):
+                    if other is not owner and a1 < x2 and x1 < a2 and b1 < y2 and y1 < b2:
+                        return True
+            return False
+        ## nodes big enough to see are in the way of titles.
+        for item in visible:
+            if item.r * scale >= 3:
+                p = item.pos()
+                add((p.x() - item.r, p.y() - item.r, p.x() + item.r, p.y() + item.r, item))
+        for item in sorted(visible, key=priority):
+            label = item.label
+            p = item.pos()
+            w = label.w / scale
+            top = p.y() + item.r + 2
+            rect = (p.x() - w / 2, top, p.x() + w / 2, top + label.h / scale, item)
+            show = item.hovered or not hits(rect)
+            if show:
+                add(rect)
+            label.setVisible(show)
 
     ## -- display
 
@@ -975,6 +1078,7 @@ class StoryGraphDialog(SizePersistedDialog):
         gprefs['fff:story graph:size by'] = size_by
         for item in self.items.values():
             item.set_radius(node_radius(item.node, size_by))
+        self.schedule_labels()
 
     def visibility_changed(self, checked=False):
         gprefs['fff:story graph:show discovered'] = self.show_discovered.isChecked()
@@ -997,6 +1101,7 @@ class StoryGraphDialog(SizePersistedDialog):
                 item.setSelected(False)
         for edge in self.edge_items:
             edge.setVisible(edge.a.isVisible() and edge.b.isVisible())
+        self.schedule_labels()
 
     def filter_changed(self, text):
         self.apply_filter()
@@ -1015,6 +1120,7 @@ class StoryGraphDialog(SizePersistedDialog):
             item.update()
         for edge in self.edge_items:
             edge.setOpacity(1.0 if not text else 0.2)
+        self.schedule_labels()
 
     def select_matches(self):
         matches = [ i for i in self.items.values() if i.match and i.isVisible() ]
@@ -1052,6 +1158,7 @@ class StoryGraphDialog(SizePersistedDialog):
                     edge.set_pen()
                     self.highlighted.append(edge)
         self.update_add_button()
+        self.schedule_labels()
 
     def update_add_button(self):
         count = len(self.addable(self.selected_nodes()))
@@ -1348,15 +1455,18 @@ class StoryGraphDialog(SizePersistedDialog):
                                   'calibre_id':(node.calibre_ids or [None])[0]}})
         self.run_fetch(items, title, None, label=_('Fetching story metadata...'))
 
-    def confirm_fetch(self, title, pages, skipped, what):
-        sleep = 0
+    def site_sleep(self):
+        '''The site's slow_down_sleep_time.'''
         try:
             from calibre_plugins.fanficfare_plugin.fff_util import get_fff_config
             config = get_fff_config('https://%s/works/1'%self.site)
-            sleep = float(config.getConfig('slow_down_sleep_time') or 0)
+            return float(config.getConfig('slow_down_sleep_time') or 0)
         except Exception as e:
             logger.debug("Story Map: no sleep time: %s"%e)
-        seconds = pages * (sleep + 2)
+            return 0.0
+
+    def confirm_fetch(self, title, pages, skipped, what):
+        seconds = pages * (self.site_sleep() + 2)
         if not skipped and seconds <= 120:
             return True
         msg = _('Fetch up to %(pages)d pages from %(site)s, about %(minutes)d minutes?')%\
@@ -1371,7 +1481,8 @@ class StoryGraphDialog(SizePersistedDialog):
         self.fetching = True
         self.plugin.question_cache = {}
         self.fetch_options.setdefault('site_counts', defaultdict(lambda : 100))
-        run = {'rate_limited':False, 'ini':ini_snippet}
+        run = {'rate_limited':False, 'slowed':0, 'ini':ini_snippet,
+               'sleep':self.site_sleep()}
         before = len(self.graph.discovered_keys()) if self.graph else 0
         try:
             LoopProgressDialog(self,
@@ -1385,40 +1496,82 @@ class StoryGraphDialog(SizePersistedDialog):
             self.fetching = False
         ## LoopProgressDialog skips its finish function when
         ## canceled, whatever was fetched stays.
-        self.finish_fetch(items, title, before)
+        self.finish_fetch(items, title, before, run)
 
     def fetch_loop(self, item, run=None, quit_fn=None):
         if run['rate_limited']:
             item['good'] = False
             item['comment'] = _('Skipped, the site asked to slow down.')
             return
-        now = datetime.now()
         try:
-            if item['kind'] == 'story':
-                story = self.plugin.discover_fetch_metadata(item['book'], self.fetch_options, quit_fn)
-                work = sg.work_from_metadata(dict(story.metadata), key=item['key'])
-                sg.record_page(self.cache, self.site, item['url'], 'story', [work], now,
-                               seeds=item['seeds'], name=item['name'])
-                item['found'] = 0
-                return
-            frompage = self.plugin.discover_get_urls(item['url'], self.fetch_options,
-                                                     quit_fn=quit_fn, ini_snippet=run['ini'])
-            works = []
-            for sd in frompage.get('storydata') or []:
-                if not sd.get('storyUrl'):
-                    continue
-                found = sg.classify_url(sd['storyUrl'])
-                if found and found[1] == self.site:
-                    works.append(sg.work_from_metadata(sd, key=found[0]))
-            sg.record_page(self.cache, self.site, item['url'], item['kind'], works, now,
-                           seeds=item['seeds'], name=item['name'])
-            item['found'] = len(works)
+            self.fetch_item(item, run, quit_fn)
         except HTTPErrorFFF as e:
-            if e.status_code in (429, 503, 525):
+            if e.status_code not in SLOW_DOWN_CODES:
+                raise
+            ## Too many requests: wait, go slower and try once more
+            ## before giving up on this run.
+            run['slowed'] += 1
+            run['sleep'] = max(run['sleep'] * 2, 8.0)
+            if not self.wait_for_site(SLOW_DOWN_WAIT, quit_fn):
                 run['rate_limited'] = True
-            raise
+                raise
+            try:
+                self.fetch_item(item, run, quit_fn)
+            except HTTPErrorFFF as e:
+                if e.status_code in SLOW_DOWN_CODES:
+                    run['rate_limited'] = True
+                raise
 
-    def finish_fetch(self, items, title, before):
+    def wait_for_site(self, seconds, quit_fn=None):
+        '''Wait for a site that asked to slow down, counting down in
+        the progress dialog.  False if canceled.'''
+        logger.info("Story Map: %s asked to slow down, waiting %ds."%(self.site,seconds))
+        progress = QApplication.activeModalWidget()
+        if not isinstance(progress, QProgressDialog):
+            progress = None
+        label = progress.labelText() if progress else None
+        end = time.time() + seconds
+        try:
+            while time.time() < end:
+                if quit_fn and quit_fn():
+                    return False
+                if progress:
+                    progress.setLabelText(_('%(site)s asks to slow down (too many requests).  Trying again in %(seconds)d seconds...')%
+                                          {'site':self.site, 'seconds':int(end - time.time())})
+                loop = QEventLoop()
+                QTimer.singleShot(500, loop.quit)
+                loop.exec_()
+        finally:
+            if progress and label is not None:
+                progress.setLabelText(label)
+        return True
+
+    def fetch_item(self, item, run, quit_fn=None):
+        now = datetime.now()
+        ini = run['ini'] or ''
+        if run['slowed']:
+            ini += '\nslow_down_sleep_time:%s'%run['sleep']
+        if item['kind'] == 'story':
+            story = self.plugin.discover_fetch_metadata(item['book'], self.fetch_options, quit_fn)
+            work = sg.work_from_metadata(dict(story.metadata), key=item['key'])
+            sg.record_page(self.cache, self.site, item['url'], 'story', [work], now,
+                           seeds=item['seeds'], name=item['name'])
+            item['found'] = 0
+            return
+        frompage = self.plugin.discover_get_urls(item['url'], self.fetch_options,
+                                                 quit_fn=quit_fn, ini_snippet=ini.strip() or None)
+        works = []
+        for sd in frompage.get('storydata') or []:
+            if not sd.get('storyUrl'):
+                continue
+            found = sg.classify_url(sd['storyUrl'])
+            if found and found[1] == self.site:
+                works.append(sg.work_from_metadata(sd, key=found[0]))
+        sg.record_page(self.cache, self.site, item['url'], item['kind'], works, now,
+                       seeds=item['seeds'], name=item['name'])
+        item['found'] = len(works)
+
+    def finish_fetch(self, items, title, before, run):
         section = self.section()
         sg.prune_works(section)
         try:
@@ -1432,7 +1585,10 @@ class StoryGraphDialog(SizePersistedDialog):
         msg = _('%(fetched)d of %(pages)d pages fetched, %(new)d more stories on the map.')%\
             {'fetched':fetched, 'pages':len(items), 'new':new}
         if failed:
-            info_dialog(self, title, '<p>'+msg+'</p><p>'+_('Pages that could not be fetched: %d')%len(failed)+'</p>',
+            more = ''
+            if run['rate_limited']:
+                more = '<p>'+_('%s asked to slow down (too many requests, HTTP 429).  What was fetched is kept.  Try again later, pages fetched already are skipped.')%self.site+'</p>'
+            info_dialog(self, title, '<p>'+msg+'</p><p>'+_('Pages that could not be fetched: %d')%len(failed)+'</p>'+more,
                         det_msg='\n'.join([ '%s: %s'%(x['url'],x.get('comment')) for x in failed ]),
                         show=True, show_copy_button=True)
         self.set_status(msg)

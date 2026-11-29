@@ -664,6 +664,12 @@ class BaseOTWAdapter(BaseSiteAdapter):
         # them, AO3 doesn't even show them if not logged in.  Only works
         # with saved user/pass--not going to prompt for list.
         if self.getConfig("username"):
+            ## Pages fetched one after another (plugin's Discover and
+            ## Story Map) share cookies, and AO3 throttles (HTTP 429)
+            ## repeated logins: only log in when not logged in yet.
+            if self.has_login_cookie():
+                logger.debug("Already logged in (cookie), not logging in again.")
+                return
             if self.getConfig("is_adult"):
                 if '?' in url:
                     addurl = "&view_adult=true"
@@ -673,9 +679,26 @@ class BaseOTWAdapter(BaseSiteAdapter):
                 addurl=""
             # just to get an authenticity_token.
             data = self.get_request(url+addurl)
+            if LOGOUT_STR in data:
+                logger.debug("Already logged in, not logging in again.")
+                return
             # login the session.
             self.performLogin(url,data)
             # get the list page with logged in session.
+
+    def has_login_cookie(self):
+        '''True if the cookiejar has a current login ("remember me")
+        cookie for the site.'''
+        try:
+            domain = self.getSiteDomain()
+            for cookie in self.get_configuration().get_cookiejar():
+                if ( cookie.name == 'remember_user_token' and
+                     cookie.domain.lstrip('.').endswith(domain.replace('www.','')) and
+                     not cookie.is_expired() ):
+                    return True
+        except Exception as e:
+            logger.debug("Checking login cookie failed: %s"%e)
+        return False
 
     def get_series_from_page(self,url,data,normalize=False,geturls=None):
         '''

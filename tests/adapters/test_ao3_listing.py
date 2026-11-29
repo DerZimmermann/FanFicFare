@@ -184,3 +184,48 @@ def test_listing_starts_at_given_page(monkeypatch, configuration):
     assert result['urllist'] == ['https://archiveofourown.org/works/2',
                                  'https://archiveofourown.org/works/3']
     assert len(requested) == 2
+
+
+def login_configuration(tmp_path):
+    configuration = Configuration(['archiveofourown.org'], 'EPUB', lightweight=True)
+    configuration.read(os.path.join(
+        os.path.dirname(__file__), '..', '..', 'fanficfare', 'defaults.ini'))
+    personal = tmp_path / 'login.ini'
+    personal.write_text('[archiveofourown.org]\nusername:someone\npassword:secret\n')
+    configuration.read(str(personal))
+    return configuration
+
+
+@pytest.mark.parametrize('logged_in,logins', [(False, 1), (True, 0)])
+def test_listing_login_only_when_needed(monkeypatch, tmp_path, logged_in, logins):
+    '''AO3 throttles repeated logins (HTTP 429): pages fetched with a
+    logged in session don't log in again.'''
+    from fanficfare.adapters.base_otw_adapter import BaseOTWAdapter, LOGOUT_STR
+    url = 'https://archiveofourown.org/users/auth/works'
+    html = page([blurb(111, 'One')], url, 1)
+    if logged_in:
+        html = html.replace('<body>', '<body><a href="/users/logout">Log Out</a>')
+    done = []
+    monkeypatch.setattr(BaseOTWAdapter, 'performLogin',
+                        lambda self, url, data: done.append(url) or True)
+    result, requested = run_listing(monkeypatch, login_configuration(tmp_path), url, {1: html})
+    assert len(done) == logins
+    assert result['urllist'] == ['https://archiveofourown.org/works/111']
+
+
+def test_listing_no_login_with_login_cookie(monkeypatch, tmp_path):
+    from http.cookiejar import Cookie
+    from fanficfare.adapters.base_otw_adapter import BaseOTWAdapter
+    url = 'https://archiveofourown.org/users/auth/works'
+    html = page([blurb(111, 'One')], url, 1)
+    configuration = login_configuration(tmp_path)
+    configuration.get_cookiejar().set_cookie(Cookie(
+        0, 'remember_user_token', 'x', None, False, '.archiveofourown.org', True, True,
+        '/', True, True, None, False, None, None, {}))
+    done = []
+    monkeypatch.setattr(BaseOTWAdapter, 'performLogin',
+                        lambda self, url, data: done.append(url) or True)
+    result, requested = run_listing(monkeypatch, configuration, url, {1: html})
+    assert done == []
+    ## no extra page fetch before the list page either.
+    assert requested == [url]
