@@ -155,7 +155,9 @@ def do_download_for_worker(book,options,merge,notification=lambda x,y:x):
             configuration = get_fff_config(book['url'],
                                            options['fileform'],
                                            options['personal.ini'],
-                                           ini_snippet=options.get('ini_snippet',None))
+                                           ini_snippet=options.get('ini_snippet',None),
+                                           ao3_camoufox=options.get('ao3_camoufox',False),
+                                           ao3_camoufox_visible=options.get('ao3_camoufox_visible',False))
 
             # images only for epub, html, even if the user mistakenly
             # turned it on else where.

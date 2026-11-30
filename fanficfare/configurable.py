@@ -206,6 +206,7 @@ def get_valid_set_options():
                'use_flaresolverr_session':(None,None,boollist),
                'use_camoufox':(None,None,boollist+['directimages']),
                'do_camoufox_warmup':(None,None,boollist),
+               'camoufox_visible':(None,None,boollist),
 
                ## currently, browser_cache_path is assumed to be
                ## shared and only ffnet uses it so far

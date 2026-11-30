@@ -300,6 +300,9 @@ class ConfigWidget(QWidget):
             prefs['checkforurlchange'] = self.basic_tab.checkforurlchange.isChecked()
             prefs['injectseries'] = self.basic_tab.injectseries.isChecked()
             prefs['matchtitleauth'] = self.basic_tab.matchtitleauth.isChecked()
+            prefs['ao3_camoufox'] = self.basic_tab.ao3_camoufox.isChecked()
+            prefs['ao3_camoufox_visible'] = self.basic_tab.ao3_camoufox_visible.isChecked()
+            prefs['ao3_camoufox_parallel'] = self.basic_tab.ao3_camoufox_parallel.value()
             prefs['do_wordcount'] = prefs_save_options[str(self.basic_tab.do_wordcount.currentText())]
             prefs['smarten_punctuation'] = self.basic_tab.smarten_punctuation.isChecked()
             prefs['reject_always'] = self.basic_tab.reject_always.isChecked()
@@ -706,6 +709,40 @@ class BasicTab(QWidget):
         self.matchtitleauth.setChecked(prefs['matchtitleauth'])
         self.l.addWidget(self.matchtitleauth)
 
+        conn_gb = groupbox = QGroupBox(_("Site Connection Options"))
+        self.l = QVBoxLayout()
+        groupbox.setLayout(self.l)
+
+        self.ao3_camoufox = QCheckBox(_("Use automated browser (Camoufox) for Archive of Our Own (AO3)?"),self)
+        self.ao3_camoufox.setToolTip(_("When checked, every connection FanFicFare makes to archiveofourown.org(story pages, chapters, searches and images) goes through an automated Camoufox browser with realistic browser headers and fingerprint, so AO3 sees all requests as coming from a real user.<br /><br />Requires calibre v9.16+ for the built-in Camoufox browser.  The first AO3 download can take noticeably longer while the Camoufox browser starts(or is downloaded).<br /><br />This overrides the <i>use_camoufox</i> personal.ini setting for AO3 only."))
+        self.ao3_camoufox.setChecked(prefs['ao3_camoufox'])
+        self.l.addWidget(self.ao3_camoufox)
+
+        self.ao3_camoufox_visible = QCheckBox(_("Use a separate visible automated browser for AO3?"),self)
+        self.ao3_camoufox_visible.setToolTip(_("When checked, AO3 downloads don't use FanFicFare's shared hidden browser.  Instead, each background download job starts its own automated Camoufox browser in a window you can see and watch it work.  The window closes when that job finishes.<br /><br />Requires the 'Use automated browser (Camoufox)' option above and calibre v9.16+."))
+        self.ao3_camoufox_visible.setChecked(prefs['ao3_camoufox_visible'])
+        self.l.addWidget(self.ao3_camoufox_visible)
+
+        horz = QHBoxLayout()
+        self.ao3_camoufox_parallel_label = QLabel(_('Parallel browser windows:'),self)
+        self.ao3_camoufox_parallel_label.setToolTip(_("Split AO3 downloads across this many background jobs, each with its own visible automated browser window.  For example, 4 opens up to 4 browser windows downloading different stories at the same time.<br /><br />Only used when downloading more than one AO3 story.  More browsers means more memory and more load on the site."))
+        horz.addWidget(self.ao3_camoufox_parallel_label)
+        self.ao3_camoufox_parallel = QSpinBox(self)
+        self.ao3_camoufox_parallel.setRange(1,8)
+        self.ao3_camoufox_parallel.setValue(prefs['ao3_camoufox_parallel'])
+        self.ao3_camoufox_parallel.setToolTip(self.ao3_camoufox_parallel_label.toolTip())
+        horz.addWidget(self.ao3_camoufox_parallel)
+        horz.addStretch(1)
+        self.l.addLayout(horz)
+
+        def ao3_camoufox_vis_enable():
+            cam = self.ao3_camoufox.isChecked()
+            self.ao3_camoufox_visible.setEnabled(cam)
+            self.ao3_camoufox_parallel.setEnabled(cam and self.ao3_camoufox_visible.isChecked())
+        self.ao3_camoufox.stateChanged.connect(ao3_camoufox_vis_enable)
+        self.ao3_camoufox_visible.stateChanged.connect(ao3_camoufox_vis_enable)
+        ao3_camoufox_vis_enable()
+
         rej_gb = groupbox = QGroupBox(_("Reject List"))
         self.l = QVBoxLayout()
         groupbox.setLayout(self.l)
@@ -747,6 +784,7 @@ class BasicTab(QWidget):
         vertright = QVBoxLayout()
         vertright.addWidget(gui_gb)
         vertright.addWidget(misc_gb)
+        vertright.addWidget(conn_gb)
         vertright.addWidget(rej_gb)
 
         horz.addLayout(vertleft)

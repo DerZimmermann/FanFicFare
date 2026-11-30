@@ -2067,6 +2067,9 @@ class FanFicFarePlugin(InterfaceAction):
         options['version'] = self.version
         logger.debug(self.version)
         options['personal.ini'] = get_fff_personalini()
+        ## passed separately because BG worker jobs can't read prefs.
+        options['ao3_camoufox'] = prefs['ao3_camoufox']
+        options['ao3_camoufox_visible'] = prefs['ao3_camoufox_visible']
         options['savemetacol'] = prefs['savemetacol']
 
         #print("prep_downloads:%s"%books)
@@ -2695,6 +2698,13 @@ class FanFicFarePlugin(InterfaceAction):
         '''
         #print("start_download_job:book_list:%s"%book_list)
 
+        ## close the foreground process's automated browser, if any, so
+        ## a visible(hed) browser window doesn't linger after the
+        ## metadata pass.  BG jobs each run their own browser.
+        if prefs['ao3_camoufox'] and prefs['ao3_camoufox_visible']:
+            from fanficfare.fetchers.camoufoxbrowser import CamoufoxBrowserSingleton
+            CamoufoxBrowserSingleton.close_browser()
+
         ## No need to BG process when CALIBREONLY!  Fake it.  if
         ## CALIBREONLY, CALIBREONLYSAVECOL called on a url that isn't
         ## in the library, it's switched to ADDNEW for that one.  Only
@@ -2738,14 +2748,36 @@ class FanFicFarePlugin(InterfaceAction):
         ### *Don't* split anthology.
         if merge:
             self.dispatch_bg_job(_("Anthology"), book_list, copy.copy(options), merge)
-        elif prefs['site_split_jobs']: ### YYY Split list into sites, one BG job per site
+        else:
             sites_lists = defaultdict(list)
             [ sites_lists[x['site']].append(x) for x in book_list ]
-            for site in sites_lists.keys():
-                site_list = sites_lists[site]
-                self.dispatch_bg_job(site, site_list, copy.copy(options), merge)
-        else:
-            self.dispatch_bg_job(None, book_list, copy.copy(options), merge)
+
+            ## AO3 separate visible browser option: split AO3 books
+            ## across several BG jobs.  Each job is its own process
+            ## with its own visible automated browser window, so
+            ## several can download at the same time.
+            if prefs['ao3_camoufox_visible'] and prefs['ao3_camoufox'] \
+               and prefs['ao3_camoufox_parallel'] > 1 \
+               and 'archiveofourown.org' in sites_lists \
+               and len(sites_lists['archiveofourown.org']) > 1:
+                ao3_list = sites_lists.pop('archiveofourown.org')
+                ## contiguous chunks, rounded up, so there are never
+                ## more jobs than books.
+                chunk_size = -(-len(ao3_list) // prefs['ao3_camoufox_parallel'])
+                chunks = [ ao3_list[i:i+chunk_size]
+                           for i in range(0,len(ao3_list),chunk_size) ]
+                for (i,ao3_chunk) in enumerate(chunks):
+                    ## unique key per job for the download batch.
+                    self.dispatch_bg_job('%s (%d/%d)'%('archiveofourown.org',i+1,len(chunks)),
+                                         ao3_chunk, copy.copy(options), merge)
+
+            if prefs['site_split_jobs']: ### YYY Split list into sites, one BG job per site
+                for site in sites_lists.keys():
+                    self.dispatch_bg_job(site, sites_lists[site], copy.copy(options), merge)
+            else:
+                rest = [ x for site_list in sites_lists.values() for x in site_list ]
+                if rest:
+                    self.dispatch_bg_job(None, rest, copy.copy(options), merge)
 
     def dispatch_bg_job(self, site, book_list, options, merge):
         options['site'] = site

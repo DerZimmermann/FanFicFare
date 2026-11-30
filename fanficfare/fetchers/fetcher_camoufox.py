@@ -68,7 +68,11 @@ class CamoufoxFetcher(Fetcher):
 
     def get_browser(self):
         if self.browser is None:
-            self.browser = CamoufoxBrowserSingleton(self.getConfig("do_camoufox_warmup")).clone_browser()
+            ## camoufox_visible:true means show the browser window,
+            ## ie headless=False.
+            self.browser = CamoufoxBrowserSingleton(
+                self.getConfig("do_camoufox_warmup"),
+                headless=not self.getConfig("camoufox_visible",False)).clone_browser()
         return self.browser
 
     def request(self,method,url,headers=None,parameters=None):

@@ -44,7 +44,7 @@ class Response(BytesIO):
 
 
 class Browser:
-    def __init__(self, warmup=False):
+    def __init__(self, warmup=False, headless=True):
         try:
             from camoufox.sync_api import Camoufox
             from playwright.sync_api import Error, TimeoutError
@@ -58,7 +58,7 @@ class Browser:
         # Match the host OS so Camoufox can also use the host GPU without
         # masking a conflicting identity with canvas noise.
         host_os = {'Windows': 'windows', 'Darwin': 'macos', 'Linux': 'linux'}[platform.system()]
-        self._manager = Camoufox(headless=True, os=host_os)
+        self._manager = Camoufox(headless=headless, os=host_os)
         self._closed = False
         try:
             # Camoufox installs its browser and fingerprint data on first use.
