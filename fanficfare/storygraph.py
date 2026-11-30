@@ -1022,6 +1022,10 @@ def record_page(cache, site, url, kind, works, now, seeds=(), name=None, error=N
     return section['pages'][url]
 
 def page_is_fresh(page, now, max_age_days):
+    '''Fetched within max_age_days and no stories of it forgotten
+    since (see forget_found()).'''
+    if page.get('stale'):
+        return False
     fetched = parse_time(page.get('fetched'))
     return bool(fetched) and now - fetched < datetime.timedelta(days=max_age_days)
 
@@ -1038,9 +1042,10 @@ def forget_found(section, library_keys, keys=None):
     '''
     Forget stories found on author and search pages without rejecting
     them, so they're off the map until found again.  keys: only these
-    stories, the pages stay.  Else all of them and their pages, so the
-    next run fetches the pages again.  Records of library books on
-    those pages stay as story pages, for their tags and author links.
+    stories, their pages stay but aren't fresh anymore.  Else all of
+    them and their pages.  Either way the next run fetches the pages
+    again.  Records of library books on those pages stay as story
+    pages, for their tags and author links.
     '''
     library_keys = set(library_keys)
     pages = section.setdefault('pages', {})
@@ -1048,8 +1053,10 @@ def forget_found(section, library_keys, keys=None):
     if keys is not None:
         drop = set(keys) - library_keys
         for page in pages.values():
-            if page.get('kind') != 'story' and page.get('urls'):
+            if page.get('kind') != 'story' and drop.intersection(page.get('urls') or []):
                 page['urls'] = [ k for k in page['urls'] if k not in drop ]
+                ## record_page() replaces it, without the mark.
+                page['stale'] = True
     else:
         kept = set( k for p in pages.values() if p.get('kind') == 'story'
                     for k in p.get('urls') or [] )

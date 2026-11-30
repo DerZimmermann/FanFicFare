@@ -489,15 +489,25 @@ def test_forget_found_selected():
     url = AU('auth') + '/works'
     sg.record_page(cache, AO3, url, 'author', [work(1), work(5), work(6)], NOW, seeds=[W(1)])
     sg.record_page(cache, AO3, 'search1', 'search', [work(6), work(7)], NOW)
+    sg.record_page(cache, AO3, 'search2', 'search', [work(8)], NOW)
     section = sg.site_section(cache, AO3)
     ## library keys are never forgotten.
     sg.forget_found(section, [W(1)], keys=[W(6), W(1)])
     assert section['pages'][url]['urls'] == [W(1), W(5)]
     assert section['pages']['search1']['urls'] == [W(7)]
-    assert sorted(section['works']) == [W(1), W(5), W(7)]
-    ## pages stay fetched.
-    assert section['pages'][url]['fetched'] == sg.format_time(NOW)
-    assert sg.build_graph(AO3, books, section).discovered_keys() == [W(5), W(7)]
+    assert sorted(section['works']) == [W(1), W(5), W(7), W(8)]
+    assert sg.build_graph(AO3, books, section).discovered_keys() == [W(5), W(7), W(8)]
+    ## pages that had them are fetched again next time, others not.
+    assert not sg.page_is_fresh(section['pages'][url], NOW, 7)
+    assert not sg.page_is_fresh(section['pages']['search1'], NOW, 7)
+    assert sg.page_is_fresh(section['pages']['search2'], NOW, 7)
+    (targets, info) = sg.author_targets(sg.build_graph(AO3, books, section), section,
+                                        NOW, 10, 7)
+    assert [t['url'] for t in targets] == [url] and info['fresh'] == 0
+    ## fetching again clears the mark and finds them again.
+    sg.record_page(cache, AO3, url, 'author', [work(1), work(5), work(6)], NOW, seeds=[W(1)])
+    assert sg.page_is_fresh(section['pages'][url], NOW, 7)
+    assert W(6) in sg.build_graph(AO3, books, section).discovered_keys()
 
 
 @pytest.mark.parametrize('text', ['', 'not json', '[]', '{"version": 99, "sites": {}}',

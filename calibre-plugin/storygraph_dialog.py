@@ -1561,10 +1561,17 @@ class StoryGraphDialog(SizePersistedDialog):
             if nolink:
                 self.fetch_stories(nolink, title)
         now = datetime.now()
-        (targets, info) = sg.author_targets(self.graph, self.section(), now,
-                                            prefs['graph_max_authors_per_run'],
-                                            prefs['graph_cache_days'],
-                                            selected=keys, force=force)
+        def targets_info(force):
+            return sg.author_targets(self.graph, self.section(), now,
+                                     prefs['graph_max_authors_per_run'],
+                                     prefs['graph_cache_days'],
+                                     selected=keys, force=force)
+        (targets, info) = targets_info(force)
+        if not targets and info['fresh'] and not force:
+            if not self.ask_fetch_again(title, _('All %(fresh)d authors were fetched within the last %(days)d days.')%
+                                        {'fresh':info['fresh'],'days':prefs['graph_cache_days']}):
+                return
+            (targets, info) = targets_info(True)
         if not targets:
             msgl = [ _('No author pages to fetch.') ]
             if info['fresh']:
@@ -1612,6 +1619,11 @@ class StoryGraphDialog(SizePersistedDialog):
                     fresh += 1
                 else:
                     todo.append(search)
+            if not todo and fresh:
+                if not self.ask_fetch_again(title, _('All %(fresh)d searches were run within the last %(days)d days.')%
+                                            {'fresh':fresh,'days':prefs['graph_cache_days']}):
+                    return
+                todo = searches
             searches = todo
         if not searches:
             msgl = [ _('No searches to run.') ]
@@ -1628,6 +1640,10 @@ class StoryGraphDialog(SizePersistedDialog):
         items = [ {'url':s['url'], 'title':s['name'], 'name':s['name'], 'kind':'search',
                    'seeds':s['seeds'], 'good':True, 'comment':''} for s in searches ]
         self.run_fetch(items, title, 'max_listing_pages:%d'%pages)
+
+    def ask_fetch_again(self, title, why):
+        return question_dialog(self, title, '<p>'+why+'</p><p>'+
+                               _('Fetch them again anyway?  Forgotten stories on them come back on the map.')+'</p>')
 
     def story_page_known(self, key):
         return key in self.section()['pages']
