@@ -1034,11 +1034,36 @@ def prune_works(section):
         if key not in used:
             del section['works'][key]
 
-def forget_site(cache, site):
-    '''Forget the site's fetched pages, keeping the layout.'''
-    section = site_section(cache, site)
-    section['works'] = {}
-    section['pages'] = {}
+def forget_found(section, library_keys, keys=None):
+    '''
+    Forget stories found on author and search pages without rejecting
+    them, so they're off the map until found again.  keys: only these
+    stories, the pages stay.  Else all of them and their pages, so the
+    next run fetches the pages again.  Records of library books on
+    those pages stay as story pages, for their tags and author links.
+    '''
+    library_keys = set(library_keys)
+    pages = section.setdefault('pages', {})
+    works = section.setdefault('works', {})
+    if keys is not None:
+        drop = set(keys) - library_keys
+        for page in pages.values():
+            if page.get('kind') != 'story' and page.get('urls'):
+                page['urls'] = [ k for k in page['urls'] if k not in drop ]
+    else:
+        kept = set( k for p in pages.values() if p.get('kind') == 'story'
+                    for k in p.get('urls') or [] )
+        for url, page in sorted(pages.items()):
+            if page.get('kind') == 'story':
+                continue
+            for key in page.get('urls') or []:
+                if key in library_keys and key in works and key not in kept:
+                    kept.add(key)
+                    pages[key] = {'kind': 'story', 'fetched': page.get('fetched'),
+                                  'name': works[key].get('title') or key,
+                                  'seeds': [key], 'urls': [key], 'error': None}
+            del pages[url]
+    prune_works(section)
 
 def get_positions(section):
     return dict( (k, (float(v[0]), float(v[1])))

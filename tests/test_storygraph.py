@@ -453,9 +453,51 @@ def test_cache_roundtrip_and_prune():
     summary = sg.cache_summary(lsection)
     assert summary == {'authors': 1, 'searches': 1, 'works': 2,
                        'oldest': '2026-11-29', 'newest': '2026-11-29'}
-    sg.forget_site(loaded, AO3)
+    sg.forget_found(lsection, [])
     assert lsection['pages'] == {} and lsection['works'] == {}
     assert sg.get_positions(lsection) == {W(1): (1.2, 5.0)}
+
+
+def test_forget_found_all_keeps_library_records():
+    books = [lib(1, tags=['F']), lib(2)]
+    cache = sg.new_cache()
+    ## library book 1 and found 5 on the author page, 2 has a story page.
+    sg.record_page(cache, AO3, AU('auth') + '/works', 'author',
+                   [work(1, ships=['A/B']), work(5), work(6)], NOW, seeds=[W(1)])
+    sg.record_page(cache, AO3, 'search1', 'search', [work(7), work(2)], NOW, seeds=[W(1)])
+    sg.record_page(cache, AO3, W(2), 'story', [work(2, ships=['C/D'])], NOW, seeds=[W(2)])
+    section = sg.site_section(cache, AO3)
+    g = sg.build_graph(AO3, books, section)
+    assert g.discovered_keys() == [W(5), W(6), W(7)]
+    sg.forget_found(section, g.library_keys())
+    assert sorted(section['pages']) == [W(1), W(2)]
+    assert all(p['kind'] == 'story' for p in section['pages'].values())
+    assert sorted(section['works']) == [W(1), W(2)]
+    assert sg.cache_summary(section)['authors'] == 0
+    g = sg.build_graph(AO3, books, section)
+    assert g.discovered_keys() == []
+    ## tags from the list pages stay.
+    assert g.nodes[W(1)].kinded['ships'] == ['A/B']
+    assert g.nodes[W(2)].kinded['ships'] == ['C/D']
+    ## a library book removed later isn't a discovery.
+    assert sg.build_graph(AO3, books[1:], section).discovered_keys() == []
+
+
+def test_forget_found_selected():
+    books = [lib(1)]
+    cache = sg.new_cache()
+    url = AU('auth') + '/works'
+    sg.record_page(cache, AO3, url, 'author', [work(1), work(5), work(6)], NOW, seeds=[W(1)])
+    sg.record_page(cache, AO3, 'search1', 'search', [work(6), work(7)], NOW)
+    section = sg.site_section(cache, AO3)
+    ## library keys are never forgotten.
+    sg.forget_found(section, [W(1)], keys=[W(6), W(1)])
+    assert section['pages'][url]['urls'] == [W(1), W(5)]
+    assert section['pages']['search1']['urls'] == [W(7)]
+    assert sorted(section['works']) == [W(1), W(5), W(7)]
+    ## pages stay fetched.
+    assert section['pages'][url]['fetched'] == sg.format_time(NOW)
+    assert sg.build_graph(AO3, books, section).discovered_keys() == [W(5), W(7)]
 
 
 @pytest.mark.parametrize('text', ['', 'not json', '[]', '{"version": 99, "sites": {}}',

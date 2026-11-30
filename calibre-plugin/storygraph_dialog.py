@@ -101,6 +101,17 @@ ACTIVATION_CHANGE = qenum(QEvent, 'Type.ActivationChange')
 PALETTE_TEXT = qenum(QPalette, 'ColorRole.Text')
 PALETTE_BASE = qenum(QPalette, 'ColorRole.Base')
 PALETTE_HIGHLIGHT = qenum(QPalette, 'ColorRole.Highlight')
+NO_ANCHOR = qenum(QGraphicsView, 'ViewportAnchor.NoAnchor')
+CONTROL_MODIFIER = qenum(Qt, 'KeyboardModifier.ControlModifier')
+NO_SCROLL_PHASE = qenum(Qt, 'ScrollPhase.NoScrollPhase')
+NATIVE_GESTURE = qenum(QEvent, 'Type.NativeGesture')
+GESTURE_BEGIN = qenum(Qt, 'NativeGestureType.BeginNativeGesture')
+GESTURE_ZOOM = qenum(Qt, 'NativeGestureType.ZoomNativeGesture')
+try:
+    ## Qt 6.2 and later.
+    GESTURE_PAN = qenum(Qt, 'NativeGestureType.PanNativeGesture')
+except AttributeError:
+    GESTURE_PAN = None
 
 def event_pos(event):
     '''Mouse event position as QPoint, Qt6 and Qt5.'''
@@ -346,23 +357,104 @@ class GraphView(QGraphicsView):
         self.setResizeAnchor(ANCHOR_VIEW_CENTER)
         self.setViewportUpdateMode(SMART_UPDATE)
         self._pan = None
+        ## fractions of pixels of touchpad moves not scrolled yet.
+        self._pan_rest = [0.0, 0.0]
+        ## this pinch also sends pan events.
+        self._gesture_pans = False
         self.space_down = False
         ## user zoomed or panned, don't fit the view automatically.
         self.user_moved = False
 
-    def zoom_by(self, factor):
+    def zoom_by(self, factor, pos=None):
+        '''Zoom by factor, keeping the map point at viewport position
+        pos (else under the mouse) in place.'''
         cur = self.transform().m11() or 1.0
         new = min(8.0, max(0.02, cur * factor))
         factor = new / cur
-        self.scale(factor, factor)
+        if pos is None:
+            self.scale(factor, factor)
+        else:
+            point = self.mapToScene(pos)
+            anchor = self.transformationAnchor()
+            self.setTransformationAnchor(NO_ANCHOR)
+            self.scale(factor, factor)
+            self.setTransformationAnchor(anchor)
+            moved = self.mapFromScene(point) - pos
+            self.pan_by(-moved.x(), -moved.y())
         self.user_moved = True
         self.dialog.schedule_labels()
 
+    def pan_by(self, dx, dy):
+        '''Move the map dx, dy pixels on screen.'''
+        rest = self._pan_rest
+        rest[0] += dx
+        rest[1] += dy
+        (ix, iy) = (int(rest[0]), int(rest[1]))
+        rest[0] -= ix
+        rest[1] -= iy
+        if ix:
+            self.horizontalScrollBar().setValue(self.horizontalScrollBar().value() - ix)
+        if iy:
+            self.verticalScrollBar().setValue(self.verticalScrollBar().value() - iy)
+        self.user_moved = True
+
+    def from_touchpad(self, event):
+        '''Wheel event from two fingers on a touchpad, not a mouse
+        wheel.  Touchpads send scroll phases and pixels on Wayland and
+        macOS, X11 marks the device.'''
+        try:
+            if event.phase() != NO_SCROLL_PHASE or not event.pixelDelta().isNull():
+                return True
+            device = event.pointingDevice()
+            return device is not None and device.type() == device.DeviceType.TouchPad
+        except Exception:
+            return False
+
     def wheelEvent(self, event):
-        delta = event.angleDelta().y()
-        if delta:
-            self.zoom_by(1.0015 ** delta)
+        if self.from_touchpad(event) and not event.modifiers() & CONTROL_MODIFIER:
+            ## two fingers move the map, pinching zooms.
+            delta = event.pixelDelta()
+            if delta.isNull():
+                ## X11: 120 per 15 pixels.
+                angle = event.angleDelta()
+                self.pan_by(angle.x() / 8.0, angle.y() / 8.0)
+            else:
+                self.pan_by(delta.x(), delta.y())
+        else:
+            delta = event.angleDelta().y()
+            if delta:
+                self.zoom_by(1.0015 ** delta, event_pos(event))
         event.accept()
+
+    def viewportEvent(self, event):
+        if event.type() == NATIVE_GESTURE:
+            self.native_gesture(event)
+            event.accept()
+            return True
+        return QGraphicsView.viewportEvent(self, event)
+
+    def native_gesture(self, event):
+        '''Touchpad pinch: zoom at the fingers and move the map with
+        them at the same time.'''
+        kind = event.gestureType()
+        if kind == GESTURE_BEGIN:
+            self._gesture_pans = False
+        elif kind == GESTURE_PAN:
+            ## X11 sends the fingers' move as a pan event.
+            self._gesture_pans = True
+            self.gesture_pan(event)
+        elif kind == GESTURE_ZOOM:
+            if event.value():
+                self.zoom_by(1.0 + event.value(), event_pos(event))
+            if not self._gesture_pans:
+                self.gesture_pan(event)
+
+    def gesture_pan(self, event):
+        delta = getattr(event, 'delta', None)
+        if delta is not None:
+            delta = delta()
+            if not delta.isNull():
+                self.pan_by(delta.x(), delta.y())
 
     def mousePressEvent(self, event):
         if event.button() == MIDDLE_BUTTON or (event.button() == LEFT_BUTTON and self.space_down):
@@ -377,9 +469,7 @@ class GraphView(QGraphicsView):
             pos = event_pos(event)
             delta = pos - self._pan
             self._pan = pos
-            self.horizontalScrollBar().setValue(self.horizontalScrollBar().value() - delta.x())
-            self.verticalScrollBar().setValue(self.verticalScrollBar().value() - delta.y())
-            self.user_moved = True
+            self.pan_by(delta.x(), delta.y())
             event.accept()
             return
         QGraphicsView.mouseMoveEvent(self, event)
@@ -409,6 +499,8 @@ class GraphView(QGraphicsView):
     def contextMenuEvent(self, event):
         item = self.node_at(event.pos())
         if item is None:
+            self.dialog.show_map_menu(event.globalPos())
+            event.accept()
             return
         if not item.isSelected():
             self.scene().clearSelection()
@@ -626,7 +718,8 @@ class StoryGraphDialog(SizePersistedDialog):
         row.addWidget(self.filter_edit, 1)
         row.addSpacing(12)
         fit = QPushButton(_('Fit'), self)
-        fit.setToolTip(_('Show the whole map (key 0).  Zoom with the mouse wheel, pan with the middle mouse button or Space+drag.'))
+        fit.setToolTip(_('Show the whole map (key 0).  Zoom with the mouse wheel, Ctrl+scrolling or pinching the touchpad, '
+                         'pan with two fingers on the touchpad, the middle mouse button or Space+drag.'))
         fit.setAutoDefault(False)
         fit.clicked.connect(partial(self.fit_view, True))
         row.addWidget(fit)
@@ -643,7 +736,8 @@ class StoryGraphDialog(SizePersistedDialog):
         menu = QMenu(reload_button)
         menu.addAction(_('Read Library Again'), self.refresh_library)
         menu.addSeparator()
-        self.forget_action = menu.addAction(_('Forget Stories Found for this Site...'), self.forget_site)
+        self.forget_action = self.add_forget_all(menu)
+        menu.aboutToShow.connect(self.update_forget_action)
         reload_button.setMenu(menu)
         row.addWidget(reload_button)
 
@@ -783,8 +877,8 @@ class StoryGraphDialog(SizePersistedDialog):
         except Exception:
             return None
 
-    def check_library_changed(self):
-        if self.fetching or self.graph is None or time.time() - self.last_check < 3:
+    def check_library_changed(self, force=False):
+        if self.fetching or self.graph is None or (not force and time.time() - self.last_check < 3):
             return
         self.last_check = time.time()
         if self.library_last_modified() != self.last_modified:
@@ -1289,15 +1383,19 @@ class StoryGraphDialog(SizePersistedDialog):
             return
         addable = self.addable(nodes)
         lib = [ n for n in nodes if n.in_library ]
+        lib_ids = [ i for n in lib for i in n.calibre_ids ]
         rejected = [ n for n in nodes if n.rejected and not n.in_library ]
+        found = [ n for n in nodes if not n.in_library ]
         menu = QMenu(self)
         action = menu.addAction(get_icon('plus.png'), _('Add to Library (%d)')%len(addable), self.add_selected)
         action.setEnabled(bool(addable))
         menu.addAction(get_icon('store.png'), _('Open in Browser'), self.open_selected)
         action = menu.addAction(get_icon('library.png'), _('Show in Library'),
-                                partial(self.plugin.show_books_in_library,
-                                        [ i for n in lib for i in n.calibre_ids ]))
+                                partial(self.plugin.show_books_in_library, lib_ids))
         action.setEnabled(bool(lib))
+        action = menu.addAction(get_icon('trash.png'), _('Remove from Library (%d)...')%len(lib_ids),
+                                self.remove_from_library)
+        action.setEnabled(bool(lib_ids) and not self.fetching)
         if self.is_otw():
             menu.addSeparator()
             menu.addAction(_('Load Their Authors\' Works'), partial(self.load_author_works, True))
@@ -1307,9 +1405,43 @@ class StoryGraphDialog(SizePersistedDialog):
         action.setEnabled(bool([ n for n in nodes if not n.in_library and not n.rejected ]))
         action = menu.addAction(_('Remove from Reject List'), self.unreject_selected)
         action.setEnabled(bool(rejected))
+        action = menu.addAction(get_icon('list_remove.png'), _('Forget Found Stories (%d)')%len(found),
+                                partial(self.forget_found, True))
+        action.setToolTip(_('Take them off the map without rejecting them.'))
+        action.setEnabled(bool(found) and not self.fetching)
+        self.add_forget_all(menu)
         menu.addSeparator()
         menu.addAction(get_icon('edit-copy.png'), _('Copy URLs'), self.copy_urls)
         menu.exec_(global_pos)
+
+    def show_map_menu(self, global_pos):
+        '''Right click on the map, not on a story.'''
+        if self.graph is None:
+            return
+        menu = QMenu(self)
+        menu.addAction(_('Fit'), partial(self.fit_view, True))
+        menu.addAction(_('Re-layout'), self.relayout)
+        menu.addSeparator()
+        self.add_forget_all(menu)
+        menu.exec_(global_pos)
+
+    def add_forget_all(self, menu):
+        action = menu.addAction(get_icon('list_remove.png'), _('Forget All Found Stories...'),
+                                partial(self.forget_found, False))
+        action.setToolTip(_('Take all stories found on this site off the map without rejecting them.  Your library is not changed.'))
+        action.setEnabled(self.has_found())
+        menu.setToolTipsVisible(True)
+        return action
+
+    def update_forget_action(self):
+        self.forget_action.setEnabled(self.has_found())
+
+    def has_found(self):
+        '''Found stories on the map, or fetched author and search pages.'''
+        if self.graph is None or self.cache is None or self.fetching:
+            return False
+        return bool(self.graph.discovered_keys()) or \
+            any( p.get('kind') != 'story' for p in self.section()['pages'].values() )
 
     def add_selected(self, *args):
         nodes = self.addable(self.selected_nodes())
@@ -1367,13 +1499,44 @@ class StoryGraphDialog(SizePersistedDialog):
         self.update_legend()
         self.update_add_button()
 
-    def forget_site(self, *args):
-        if not question_dialog(self, _('Forget Stories Found'),
-                               _('Forget the stories found on %s?  Your library is not changed.')%self.site):
+    def forget_found(self, selected_only, checked=False):
+        '''Take found stories off the map without rejecting them,
+        selected ones or all of the site's.'''
+        if self.graph is None or self.fetching:
             return
-        sg.forget_site(self.cache, self.site)
-        self.save_cache()
+        keys = None
+        if selected_only:
+            keys = [ n.key for n in self.selected_nodes() if not n.in_library ]
+            if not keys:
+                return
+        elif not question_dialog(self, _('Forget All Found Stories'),
+                                 '<p>'+_('Take all %(count)d stories found on %(site)s off the map?')%
+                                 {'count':len(self.graph.discovered_keys()), 'site':self.site}+'</p><p>'+
+                                 _('They are not rejected, Load Author Works and Find Similar fetch their pages again.  '
+                                   'Your library is not changed.')+'</p>'):
+            return
+        sg.forget_found(self.section(), self.graph.library_keys(), keys)
         self.rebuild()
+        try:
+            self.save_cache()
+        except Exception as e:
+            logger.warning("Story Map: saving failed: %s"%e)
+        if keys:
+            self.set_status(_('%d stories taken off the map, they come back when their author or search pages are fetched again.')%len(keys))
+
+    def remove_from_library(self, checked=False):
+        '''Delete the selected library books the way Calibre's Remove
+        Books does: it asks first and keeps them in the recycle bin.'''
+        ids = [ i for n in self.selected_nodes() if n.in_library for i in n.calibre_ids ]
+        if not ids or self.fetching:
+            return
+        self.gui.iactions['Remove Books'].do_library_delete(ids)
+        ## Calibre deletes many books in the background.
+        for delay in (100, 2000, 6000, 15000):
+            QTimer.singleShot(delay, self.recheck_library)
+
+    def recheck_library(self):
+        self.check_library_changed(force=True)
 
     ## -- fetching from the site
 
