@@ -49,3 +49,85 @@ def test_startup_failure_is_not_masked_by_cleanup(monkeypatch):
     with pytest.raises(RuntimeError, match='startup failed'):
         with camoufoxbrowser.cli_browser_session():
             raise RuntimeError('startup failed')
+
+
+def test_singleton_init_is_thread_safe_and_passes_max_tabs(monkeypatch):
+    import threading
+    import time
+
+    created = []
+
+    class FakeBrowser:
+        def __init__(self, **kwargs):
+            time.sleep(0.05)
+            created.append(kwargs)
+            self.closed = False
+
+        def clone_browser(self):
+            return SimpleNamespace(owner=self)
+
+        def shutdown(self):
+            self.closed = True
+
+    monkeypatch.setattr(camoufoxbrowser.CamoufoxBrowserSingleton, '_instance', None)
+    monkeypatch.setattr(camoufoxbrowser.CamoufoxBrowserSingleton, '_max_tabs', None)
+    monkeypatch.setattr(camoufoxbrowser, 'find_spec', lambda name: None)
+    monkeypatch.setattr(camoufoxbrowser, 'CliCamoufoxBrowser', FakeBrowser)
+
+    camoufoxbrowser.CamoufoxBrowserSingleton.set_max_tabs(8)
+    assert camoufoxbrowser.CamoufoxBrowserSingleton.get_running_browser() is None
+
+    barrier = threading.Barrier(6)
+    clones = []
+    errors = []
+
+    def worker():
+        try:
+            barrier.wait(timeout=5)
+            clones.append(camoufoxbrowser.CamoufoxBrowserSingleton(False).clone_browser())
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5)
+
+    assert not errors
+    assert len(created) == 1
+    assert created[0] == {'warmup': False, 'max_tabs': 8}
+    assert 'headless' not in created[0]
+    assert len(clones) == 6
+    running = camoufoxbrowser.CamoufoxBrowserSingleton.get_running_browser()
+    assert running is not None
+    assert all(c.owner is running for c in clones)
+
+    camoufoxbrowser.CamoufoxBrowserSingleton.close_browser()
+    assert running.closed is True
+    assert camoufoxbrowser.CamoufoxBrowserSingleton._instance is None
+    assert camoufoxbrowser.CamoufoxBrowserSingleton._max_tabs is None
+
+
+def test_singleton_init_failure_resets_instance(monkeypatch):
+    calls = 0
+
+    class FlakyBrowser:
+        def __init__(self, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise RuntimeError('launch failed')
+
+    monkeypatch.setattr(camoufoxbrowser.CamoufoxBrowserSingleton, '_instance', None)
+    monkeypatch.setattr(camoufoxbrowser.CamoufoxBrowserSingleton, '_max_tabs', None)
+    monkeypatch.setattr(camoufoxbrowser, 'find_spec', lambda name: None)
+    monkeypatch.setattr(camoufoxbrowser, 'CliCamoufoxBrowser', FlakyBrowser)
+
+    with pytest.raises(RuntimeError, match='launch failed'):
+        camoufoxbrowser.CamoufoxBrowserSingleton(False)
+
+    assert camoufoxbrowser.CamoufoxBrowserSingleton._instance is None
+    inst = camoufoxbrowser.CamoufoxBrowserSingleton(False)
+    assert inst._initialized is True
+    camoufoxbrowser.CamoufoxBrowserSingleton.close_browser()

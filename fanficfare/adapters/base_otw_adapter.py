@@ -19,7 +19,9 @@ import logging
 logger = logging.getLogger(__name__)
 import re
 import json
+import threading
 import weakref
+from collections import defaultdict
 from urllib.parse import urlparse, urlunparse, parse_qsl, urlencode
 
 from ..htmlcleanup import stripHTML
@@ -32,6 +34,10 @@ LOGOUT_STR='href="/users/logout'
 ## {cookiejar:set of site domains} logins were tried for, list pages
 ## log in only once per cookiejar (session).
 _login_tried = weakref.WeakKeyDictionary()
+## Serialize logins across parallel worker threads sharing one browser
+## session so only one thread hits token_dispenser.json + /users/login.
+_login_lock = threading.Lock()
+_login_generations = defaultdict(int)
 
 class BaseOTWAdapter(BaseSiteAdapter):
 
@@ -158,6 +164,18 @@ class BaseOTWAdapter(BaseSiteAdapter):
         else:
             return True
 
+    def _ensure_logged_in(self, url, data, login_gen):
+        """Log in once across concurrent threads sharing a session."""
+        domain = self.getSiteDomain()
+        with _login_lock:
+            if _login_generations[domain] != login_gen:
+                logger.debug("Another thread logged into %s; reusing shared session."%domain)
+                return True
+            result = self.performLogin(url, data)
+            if result is not False:
+                _login_generations[domain] += 1
+            return result
+
     ## Getting the chapter list and the meta data, plus 'is adult' checking.
     def extractChapterUrlsAndMetadata(self):
 
@@ -169,10 +187,11 @@ class BaseOTWAdapter(BaseSiteAdapter):
         if '/chapters/' in self.url:
             churl = self.url+self.addurl
             logger.debug("Converting TEMP chapters URL to storyUrl")
+            login_gen = _login_generations[self.getSiteDomain()]
             data = self.get_request(churl)
             if self.needToLoginCheck(data) or \
                     ( self.getConfig("always_login") and LOGOUT_STR not in data ):
-                self.performLogin(churl,data)
+                self._ensure_logged_in(churl,data,login_gen)
                 data = self.get_request(churl,usecache=False)
             # logger.debug(data)
 
@@ -202,6 +221,7 @@ class BaseOTWAdapter(BaseSiteAdapter):
         url = self.url+'/navigate'+self.addurl
         logger.info("url: "+url)
 
+        login_gen = _login_generations[self.getSiteDomain()]
         data = self.get_request(url)
         if '<h2 class="heading">Error 503 - Service unavailable</h2>' in data:
             # note that it's not *actually* a 503 code...
@@ -214,7 +234,7 @@ class BaseOTWAdapter(BaseSiteAdapter):
         # logger.debug(data)
         if self.needToLoginCheck(data) or \
                 ( self.getConfig("always_login") and LOGOUT_STR not in data ):
-            self.performLogin(url,data)
+            self._ensure_logged_in(url,data,login_gen)
             data = self.get_request(url,usecache=False)
 
         metaurl = self.url+self.addurl

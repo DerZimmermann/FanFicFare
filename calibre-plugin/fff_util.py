@@ -9,6 +9,7 @@ from functools import reduce
 from io import StringIO
 
 import re
+import threading
 import logging
 logger = logging.getLogger(__name__)
 
@@ -20,11 +21,22 @@ from fanficfare.ensure import ensure_text
 import configparser
 from collections.abc import MutableSet
 
+_plugin_defaults_text = None
+_plugin_defaults_lock = threading.Lock()
+
+def _get_plugin_defaults_text():
+    global _plugin_defaults_text
+    if _plugin_defaults_text is None:
+        with _plugin_defaults_lock:
+            if _plugin_defaults_text is None:
+                _plugin_defaults_text = ensure_text(get_resources("plugin-defaults.ini"))
+    return _plugin_defaults_text
+
 def get_fff_personalini():
     return prefs['personal.ini']
 
 def get_fff_config(url,fileform="epub",personalini=None,ini_snippet=None,
-                   ao3_camoufox=None,ao3_camoufox_visible=None):
+                   ao3_camoufox=None):
     if not personalini:
         personalini = get_fff_personalini()
     sections=['unknown']
@@ -33,26 +45,19 @@ def get_fff_config(url,fileform="epub",personalini=None,ini_snippet=None,
     except Exception as e:
         logger.debug("Failed trying to get ini config for url(%s): %s, using section %s instead"%(url,e,sections))
     configuration = Configuration(sections,fileform)
-    configuration.read_file(StringIO(ensure_text(get_resources("plugin-defaults.ini"))))
+    configuration.read_file(StringIO(_get_plugin_defaults_text()))
     configuration.read_file(StringIO(ensure_text(personalini)))
     if ini_snippet:
         logger.debug("ini_snippet:\n%s"%make_safe_ini(ini_snippet))
         configuration.read_file(StringIO("[overrides]\n"+ensure_text(ini_snippet)))
     if ao3_camoufox is None:
         ao3_camoufox = prefs['ao3_camoufox']
-    if ao3_camoufox_visible is None:
-        ao3_camoufox_visible = prefs['ao3_camoufox_visible']
     if ao3_camoufox and configuration.site == 'archiveofourown.org':
         ## plugin option: use the automated browser(Camoufox) for
         ## *all* AO3 connections so AO3 sees every request as coming
         ## from a real user.  [overrides] wins over personal.ini.
         logger.debug("AO3 Camoufox plugin option enabled")
         configuration.set("overrides","use_camoufox","true")
-        if ao3_camoufox_visible:
-            ## plugin option: run the automated browser as separate
-            ## visible windows instead of FFF's shared hidden browser.
-            logger.debug("AO3 visible browser plugin option enabled")
-            configuration.set("overrides","camoufox_visible","true")
         configuration.reset_cached_config()
 
     return configuration

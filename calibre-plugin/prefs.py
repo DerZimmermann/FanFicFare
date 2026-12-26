@@ -151,11 +151,9 @@ default_prefs['mark_series_anthologies'] = False
 default_prefs['checkforurlchange'] = True
 default_prefs['injectseries'] = False
 default_prefs['matchtitleauth'] = True
-## Use the automated Camoufox browser for all AO3 connections.
+## Use the automated Camoufox browser (headless) for all AO3
+## connections, and how many AO3 stories to download in parallel tabs.
 default_prefs['ao3_camoufox'] = False
-## Run AO3's automated browser as separate visible windows instead of
-## FFF's shared hidden browser, and how many to run in parallel.
-default_prefs['ao3_camoufox_visible'] = False
 default_prefs['ao3_camoufox_parallel'] = 1
 default_prefs['do_wordcount'] = SAVE_YES_UNLESS_SITE
 default_prefs['smarten_punctuation'] = False

@@ -108,8 +108,9 @@ class Fetcher(object):
                                  headers=headers,
                                  parameters=parameters)
         data = fetchresp.content
-        if self.get_cookiejar().autosave and self.get_cookiejar().filename:
-            self.get_cookiejar().save_cookiejar()
+        jar = self.get_cookiejar()
+        if jar.autosave and jar.filename:
+            jar.save_cookiejar()
         return fetchresp
 
     def condition_url(self, url):

@@ -29,56 +29,93 @@ from .camoufoxbrowser_cli import Browser as CliCamoufoxBrowser
 class CamoufoxBrowserSingleton:
     _instance = None
     _lock = threading.Lock()
+    _max_tabs = None
 
     def __new__(cls,*args,**kwargs):
-        if cls._instance is None:
-            with cls._lock:
-                # Another thread could have created the instance
-                # before we acquired the lock. So check that the
-                # instance is still nonexistent.
-                if cls._instance is None:
-                    cls._instance = super().__new__(cls)
-                    cls._instance._initialized = False
-        return cls._instance
+        with cls._lock:
+            if cls._instance is None:
+                cls._instance = super().__new__(cls)
+                cls._instance._initialized = False
+            return cls._instance
 
-    def __init__(self,warmup,headless=True):
-        # Only initialize once
-        if not self._initialized:
-            logger.debug("Initializing Camoufox singleton browser(headless=%s)"%headless)
-            if find_spec('calibre') is not None:
-                from calibre.web.automate.recipes import Browser as CamoufoxBrowser
-            else:
-                CamoufoxBrowser = CliCamoufoxBrowser
-            self.browser = CamoufoxBrowser(
-                warmup=warmup,
-                headless=headless,
-                # user_agent=kwargs['user_agent'],
-                # verify_ssl_certificates=kwargs.get('verify_ssl_certificates', False),
-                # # A tab per download thread, so that the images of an article
-                # # are taken from the tab that rendered it
-                # max_tabs=self.simultaneous_downloads,
-                # warmup_excluded_domains=self.warmup_excluded_domains(),
-                )
-            self.headless = headless
-            self._initialized = True
-        elif getattr(self,'headless',True) != headless:
-            logger.debug("Camoufox browser already started with headless=%s;"
-                         " ignoring headless=%s"%(self.headless,headless))
+    def __init__(self,warmup,max_tabs=None):
+        # Hold the lock across initialization so concurrent threads
+        # don't launch multiple browsers or clone before self.browser exists.
+        with self._lock:
+            if not self._initialized:
+                tabs = max_tabs if max_tabs is not None else self._max_tabs
+                logger.debug("Initializing Camoufox singleton browser(max_tabs=%s)"%tabs)
+                if find_spec('calibre') is not None:
+                    from calibre.web.automate.recipes import Browser as CamoufoxBrowser
+                else:
+                    CamoufoxBrowser = CliCamoufoxBrowser
+                kwargs = {'warmup': warmup}
+                if tabs is not None:
+                    kwargs['max_tabs'] = tabs
+                try:
+                    self.browser = CamoufoxBrowser(
+                        **kwargs,
+                        # user_agent=kwargs['user_agent'],
+                        # verify_ssl_certificates=kwargs.get('verify_ssl_certificates', False),
+                        # warmup_excluded_domains=self.warmup_excluded_domains(),
+                        )
+                except BaseException:
+                    type(self)._instance = None
+                    raise
+                self._synced_cookies = set()
+                self._initialized = True
 
     def clone_browser(self):
         """A browser sharing this one's Camoufox instance but with a tab of its own."""
         logger.debug("Cloning Camoufox singleton browser")
         return self.browser.clone_browser()
 
+    def mark_cookies_synced(self, cookie_keys):
+        """Record cookie tuples already present in this browser instance."""
+        with self._lock:
+            self._synced_cookies.update(cookie_keys)
+
+    def take_unsynced_cookies(self, cookies):
+        """Return cookies not yet synced with this browser and mark them synced."""
+        unsynced = []
+        with self._lock:
+            for c in cookies:
+                key = (c.name, c.value, c.domain, c.path)
+                if key not in self._synced_cookies:
+                    self._synced_cookies.add(key)
+                    unsynced.append(c)
+        return unsynced
+
+    @classmethod
+    def set_max_tabs(cls, max_tabs):
+        """Configure max_tabs to use when the singleton browser starts."""
+        with cls._lock:
+            cls._max_tabs = max_tabs
+
+    @classmethod
+    def get_running_instance(cls):
+        """Return the singleton instance if initialized, without starting a browser."""
+        with cls._lock:
+            instance = cls._instance
+            if instance is not None and instance._initialized:
+                return instance
+            return None
+
+    @classmethod
+    def get_running_browser(cls):
+        """Return the underlying browser if already initialized, without starting one."""
+        instance = cls.get_running_instance()
+        if instance is not None:
+            return getattr(instance, 'browser', None)
+        return None
+
     @classmethod
     def close_browser(cls):
-        """Close and discard the singleton's browser, if there is one.
-
-        Used so a visible(hed) browser window doesn't linger after the
-        foreground metadata pass in the calibre GUI process.  BG worker
-        processes close their browsers by exiting.
-        """
-        instance = cls._instance
+        """Close and discard the singleton's browser, if there is one."""
+        with cls._lock:
+            instance = cls._instance
+            cls._instance = None
+            cls._max_tabs = None
         if instance is not None and instance._initialized:
             browser = getattr(instance,'browser',None)
             if browser is not None:
@@ -89,7 +126,6 @@ class CamoufoxBrowserSingleton:
                         browser.close()
                 except Exception as e:
                     logger.debug("Failed to close Camoufox browser: %s"%e)
-            cls._instance = None
 
 
 @contextmanager

@@ -7,11 +7,14 @@ __docformat__ = 'restructuredtext en'
 import logging
 logger = logging.getLogger(__name__)
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from time import sleep
 from datetime import datetime, time
 from io import StringIO
 from collections import defaultdict
 import sys
+import threading
 
 from calibre.utils.date import local_tz
 
@@ -51,17 +54,24 @@ def do_download_worker_single(site,
         ## @do_cprofile decorator
         @do_cprofile
         def profiled_func():
+            from fanficfare.fetchers.cache_basic import BasicCache
+            from fanficfare.fetchers.base_fetcher import Fetcher
+            from fanficfare.fetchers.camoufoxbrowser import CamoufoxBrowserSingleton
+
             count = 0
             totals = {}
-            # can't do direct assignment in list comprehension?  I'm sure it
-            # makes sense to some pythonista.
-            # [ totals[x['url']]=0.0 for x in book_list if x['good'] ]
-            [ totals.update({x['url']:0.0}) for x in book_list if x['good']  ]
-            # logger.debug(sites_lists.keys())
+            notif_lock = threading.Lock()
+            postproc_lock = threading.Lock()
+            for x in book_list:
+                if x['good']:
+                    totals[x['url']] = 0.0
 
             def do_indiv_notif(percent,msg):
-                totals[msg] = percent/len(totals)
-                notification(max(0.01,sum(totals.values())), _('%(count)d of %(total)d stories finished downloading')%{'count':count,'total':len(totals)})
+                with notif_lock:
+                    if not totals:
+                        return
+                    totals[msg] = percent/len(totals)
+                    notification(min(1.0,max(0.01,sum(totals.values()))), _('%(count)d of %(total)d stories finished downloading')%{'count':count,'total':len(totals)})
 
             do_list = []
             done_list = []
@@ -73,10 +83,76 @@ def do_download_worker_single(site,
                     do_list.append(book)
                 else:
                     done_list.append(book)
-            for book in do_list:
-                # logger.info("%s"%book['url'])
-                done_list.append(do_download_for_worker(book,options,merge,do_indiv_notif))
-                count += 1
+
+            ## Load shared cache, cookiejar and series storydata map
+            ## once up front (thread-safe and without starting Camoufox
+            ## eagerly).
+            if do_list:
+                if 'basic_cache' not in options and 'basic_cachefile' in options:
+                    bc = BasicCache()
+                    bc.load_cache(options['basic_cachefile'])
+                    options['basic_cache'] = bc
+                if 'cookiejar' not in options and 'cookiejarfile' in options:
+                    cj = Fetcher(None, None).get_cookiejar()
+                    cj.load_cookiejar(options['cookiejarfile'])
+                    options['cookiejar'] = cj
+                storydata = options.get('frompage', {}).get('storydata')
+                if storydata and '_storydata_map' not in options:
+                    from fanficfare import adapters
+                    sd_map = {}
+                    for sd in storydata:
+                        surl = adapters.getNormalStoryURL(sd['storyUrl'])
+                        if surl:
+                            sd_map[surl] = sd
+                    options['_storydata_map'] = sd_map
+
+            ao3_parallel = int(options.get('ao3_camoufox_parallel', 1) or 1)
+            if options.get('ao3_camoufox') and ao3_parallel > 1:
+                ao3_books = [ b for b in do_list if b.get('site') == 'archiveofourown.org' ]
+                other_books = [ b for b in do_list if b.get('site') != 'archiveofourown.org' ]
+            else:
+                ao3_books = []
+                other_books = do_list
+
+            try:
+                if len(ao3_books) > 1:
+                    workers = min(ao3_parallel, len(ao3_books))
+                    stagger = float(options.get('ao3_camoufox_stagger', 0.5))
+                    CamoufoxBrowserSingleton.set_max_tabs(max(5, workers))
+                    logger.info("Downloading %d AO3 stories in parallel (%d headless Camoufox tabs)" % (len(ao3_books), workers))
+
+                    def run_ao3_book(idx_book):
+                        nonlocal count
+                        idx, book = idx_book
+                        orig_url = book['url']
+                        if stagger > 0 and 0 < idx < workers:
+                            sleep(idx * stagger)
+                        res = do_download_for_worker(
+                            book, options, merge, do_indiv_notif,
+                            in_plugin_ctx=True, postproc_lock=postproc_lock)
+                        with notif_lock:
+                            count += 1
+                            if totals:
+                                totals[orig_url] = 1.0/len(totals)
+                                notification(min(1.0,max(0.01,sum(totals.values()))),
+                                             _('%(count)d of %(total)d stories finished downloading')%{'count':count,'total':len(totals)})
+                        return res
+
+                    with ThreadPoolExecutor(max_workers=workers) as pool:
+                        for res in pool.map(run_ao3_book, enumerate(ao3_books)):
+                            done_list.append(res)
+                else:
+                    other_books = do_list
+
+                for book in other_books:
+                    # logger.info("%s"%book['url'])
+                    done_list.append(do_download_for_worker(
+                        book, options, merge, do_indiv_notif,
+                        in_plugin_ctx=True, postproc_lock=postproc_lock))
+                    with notif_lock:
+                        count += 1
+            finally:
+                CamoufoxBrowserSingleton.close_browser()
             return finish_download(done_list)
         return profiled_func()
 
@@ -121,15 +197,20 @@ def finish_download(donelist):
     # return the book list as the job result
     return book_list
 
-def do_download_for_worker(book,options,merge,notification=lambda x,y:x):
+def do_download_for_worker(book,options,merge,notification=lambda x,y:x,
+                           in_plugin_ctx=False,postproc_lock=None):
     '''
     Child job, to download story when run as a worker job
     '''
 
-    from calibre_plugins.fanficfare_plugin import FanFicFareBase
-    fffbase = FanFicFareBase(options['plugin_path'])
-    with fffbase: # so the sys.path was modified while loading the
-                  # plug impl.
+    if in_plugin_ctx:
+        ctx = nullcontext()
+    else:
+        from calibre_plugins.fanficfare_plugin import FanFicFareBase
+        ctx = FanFicFareBase(options['plugin_path'])
+    pp_lock = postproc_lock if postproc_lock is not None else nullcontext()
+    with ctx: # so the sys.path was modified while loading the
+              # plug impl.
         from calibre_plugins.fanficfare_plugin.prefs import (
                 SAVE_YES, SAVE_YES_UNLESS_SITE, OVERWRITE, OVERWRITEALWAYS, UPDATE,
                 UPDATEALWAYS, ADDNEW, SKIP, CALIBREONLY, CALIBREONLYSAVECOL)
@@ -141,6 +222,7 @@ def do_download_for_worker(book,options,merge,notification=lambda x,y:x):
 
         from calibre_plugins.fanficfare_plugin.fff_util import get_fff_config
 
+        configuration = None
         try:
             logger.info("\n\n" + ("-"*80) + " " + book['url'])
             ## No need to download at all.  Can happen now due to
@@ -156,8 +238,7 @@ def do_download_for_worker(book,options,merge,notification=lambda x,y:x):
                                            options['fileform'],
                                            options['personal.ini'],
                                            ini_snippet=options.get('ini_snippet',None),
-                                           ao3_camoufox=options.get('ao3_camoufox',False),
-                                           ao3_camoufox_visible=options.get('ao3_camoufox_visible',False))
+                                           ao3_camoufox=options.get('ao3_camoufox',False))
 
             # images only for epub, html, even if the user mistakenly
             # turned it on else where.
@@ -188,15 +269,21 @@ def do_download_for_worker(book,options,merge,notification=lambda x,y:x):
                 configuration.set_cookiejar(options['cookiejar'])
 
             story = None
-            storydata = options.get('frompage',{}).get('storydata')
-            # ignore_chapter_url_list requires chapter list to compare
-            if storydata and not adapter.getConfig('ignore_chapter_url_list'):
-                for sd in storydata:
-                    surl = adapters.getNormalStoryURL(sd['storyUrl'])
-                    if book['url'] == surl:
-                        ## matched, use metadata from series page.
-                        story = adapter.getStorySeriesMetadataOnly(sd)
-                        continue
+            sd_map = options.get('_storydata_map')
+            if sd_map is not None and not adapter.getConfig('ignore_chapter_url_list'):
+                sd = sd_map.get(book['url'])
+                if sd is not None:
+                    story = adapter.getStorySeriesMetadataOnly(sd)
+            else:
+                storydata = options.get('frompage',{}).get('storydata')
+                # ignore_chapter_url_list requires chapter list to compare
+                if storydata and not adapter.getConfig('ignore_chapter_url_list'):
+                    for sd in storydata:
+                        surl = adapters.getNormalStoryURL(sd['storyUrl'])
+                        if book['url'] == surl:
+                            ## matched, use metadata from series page.
+                            story = adapter.getStorySeriesMetadataOnly(sd)
+                            continue
             if not story:
                 story = adapter.getStoryMetadataOnly()
             ## story exists on the site, for 'story gone' detection.
@@ -403,7 +490,8 @@ def do_download_for_worker(book,options,merge,notification=lambda x,y:x):
             if options['do_wordcount'] == SAVE_YES or (
                 options['do_wordcount'] == SAVE_YES_UNLESS_SITE and not story.getMetadataRaw('numWords') ):
                 try:
-                    wordcount = get_word_count(outfile)
+                    with pp_lock:
+                        wordcount = get_word_count(outfile)
                     # logger.info("get_word_count:%s"%wordcount)
                     # clear cache for the rather unusual case of
                     # numWords affecting other previously cached
@@ -431,7 +519,8 @@ def do_download_for_worker(book,options,merge,notification=lambda x,y:x):
                 opts = O(**opts)
 
                 log = Log(level=Log.DEBUG)
-                polish({outfile:outfile}, opts, log, logger.info)
+                with pp_lock:
+                    polish({outfile:outfile}, opts, log, logger.info)
             ## here to catch tags set in chapters in literotica for
             ## both overwrites and updates.
             book['tags'] = story.getSubjectTags(removeallentities=True)
@@ -470,6 +559,11 @@ def do_download_for_worker(book,options,merge,notification=lambda x,y:x):
             ## mean the story is gone.
             book['story_gone'] = is_story_gone_error(e) and not book.get('story_found',False)
             logger.info("Exception: %s:%s"%(book,book['comment']),exc_info=True)
+        finally:
+            if configuration is not None and getattr(configuration, 'fetcher', None) is not None:
+                close_fn = getattr(configuration.fetcher, 'close', None)
+                if close_fn is not None:
+                    close_fn()
     return book
 
 ## calibre's columns for an existing book are passed in and injected

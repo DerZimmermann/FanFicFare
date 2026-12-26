@@ -18,6 +18,7 @@
 import logging
 logger = logging.getLogger(__name__)
 
+from contextlib import nullcontext
 import urllib
 from http import cookiejar as cj
 
@@ -31,48 +32,81 @@ class CamoufoxFetcher(Fetcher):
     def __init__(self,getConfig_fn,getConfigList_fn):
         super(CamoufoxFetcher,self).__init__(getConfig_fn,getConfigList_fn)
         self.browser = None
+        self._singleton = None
+
+    def _snapshot_cookiejar(self, cookiejar):
+        if not cookiejar:
+            return []
+        lock = getattr(cookiejar, '_cookies_lock', None)
+        with (lock if lock is not None else nullcontext()):
+            return list(cookiejar)
+
+    def _sync_cookiejar_to_browser(self):
+        if self.browser is None or not self.cookiejar:
+            return
+        cookies = self._snapshot_cookiejar(self.cookiejar)
+        if not cookies:
+            return
+        if self._singleton is not None:
+            cookies = self._singleton.take_unsynced_cookies(cookies)
+        for c in cookies:
+            # logger.debug(f'{c=}')
+            self.browser.set_cookie(c.name,c.value,c.domain,c.path)
 
     def get_cookiejar(self,filename=None,mozilla=False):
         self.cookiejar = super(CamoufoxFetcher,self).get_cookiejar(filename,mozilla)
-        for c in self.get_browser().cookies():
-            # logger.debug(f'{c=}')
-            ## session cookies come as -1, cookiejar treats that as
-            ## long expired and doesn't send them.
-            expires = c['expires'] if c['expires'] and c['expires'] > 0 else None
-            self.cookiejar.set_cookie(cj.Cookie(
-                    version=0,
-                    name=c['name'],
-                    value=c['value'],
-                    port=None,
-                    port_specified=False,
-                    domain=c['domain'],
-                    domain_specified=False,
-                    domain_initial_dot=False,
-                    path=c['path'],
-                    path_specified=True,
-                    secure=c['secure'],
-                    expires=expires,
-                    discard=expires is None,
-                    comment=None,
-                    comment_url=None,
-                    rest={'HttpOnly': c['httpOnly']},
-                    rfc2109=False))
+        singleton = self._singleton
+        browser = self.browser
+        if browser is None:
+            # Don't cold-start Camoufox just to read an empty cookiejar
+            # (e.g. during foreground queuing with bgmeta=True).
+            singleton = CamoufoxBrowserSingleton.get_running_instance()
+            if singleton is not None:
+                browser = getattr(singleton, 'browser', None)
+        if browser is not None:
+            synced_keys = []
+            for c in browser.cookies():
+                # logger.debug(f'{c=}')
+                ## session cookies come as -1, cookiejar treats that as
+                ## long expired and doesn't send them.
+                expires = c['expires'] if c['expires'] and c['expires'] > 0 else None
+                synced_keys.append((c['name'], c['value'], c['domain'], c['path']))
+                self.cookiejar.set_cookie(cj.Cookie(
+                        version=0,
+                        name=c['name'],
+                        value=c['value'],
+                        port=None,
+                        port_specified=False,
+                        domain=c['domain'],
+                        domain_specified=False,
+                        domain_initial_dot=False,
+                        path=c['path'],
+                        path_specified=True,
+                        secure=c['secure'],
+                        expires=expires,
+                        discard=expires is None,
+                        comment=None,
+                        comment_url=None,
+                        rest={'HttpOnly': c['httpOnly']},
+                        rfc2109=False))
+            if synced_keys and singleton is not None and hasattr(singleton, 'mark_cookies_synced'):
+                singleton.mark_cookies_synced(synced_keys)
         return self.cookiejar
 
     def set_cookiejar(self,cookiejar):
         super(CamoufoxFetcher,self).set_cookiejar(cookiejar)
         # logger.debug("Camoufox set_cookiejar")
-        for c in cookiejar:
-            # logger.debug(f'{c=}')
-            self.get_browser().set_cookie(c.name,c.value,c.domain,c.path)
+        # Defer pushing cookies until the browser is actually needed,
+        # so skipped/cached/bgmeta books don't start Camoufox.
+        if self.browser is not None:
+            self._sync_cookiejar_to_browser()
 
     def get_browser(self):
         if self.browser is None:
-            ## camoufox_visible:true means show the browser window,
-            ## ie headless=False.
-            self.browser = CamoufoxBrowserSingleton(
-                self.getConfig("do_camoufox_warmup"),
-                headless=not self.getConfig("camoufox_visible",False)).clone_browser()
+            self._singleton = CamoufoxBrowserSingleton(
+                self.getConfig("do_camoufox_warmup"))
+            self.browser = self._singleton.clone_browser()
+            self._sync_cookiejar_to_browser()
         return self.browser
 
     def request(self,method,url,headers=None,parameters=None):
@@ -124,7 +158,7 @@ class CamoufoxFetcher(Fetcher):
                 resp2 = self.get_browser().open_novisit(url,
                                                         data=parameters,
                                                         timeout=timeout)
-                logger.debug("resp2 code:%s"%resp.status)
+                logger.debug("resp2 code:%s"%resp2.status)
                 return FetcherResponse(resp2.read(),
                                        resp2.url)
             return FetcherResponse(data,
@@ -146,7 +180,15 @@ class CamoufoxFetcher(Fetcher):
             if resp2 is not None:
                 resp2.close()
 
-    def __del__(self):
+    def close(self):
         if self.browser is not None:
+            browser = self.browser
+            self.browser = None
             logger.debug("browser clone released")
-            self.browser.release()
+            try:
+                browser.release()
+            except Exception as e:
+                logger.debug("Failed to release Camoufox browser clone: %s"%e)
+
+    def __del__(self):
+        self.close()
